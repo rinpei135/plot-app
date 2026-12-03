@@ -8,6 +8,7 @@ const FORMAT = 1;
 const PREVIEW = !!window.PLOT_PREVIEW;
 let memHash = '';
 const getHash = () => (PREVIEW ? memHash : location.hash);
+const SYNC = window.PlotSync || null; // sync.js（Googleドライブ同期）。無ければ同期なしで動く
 
 // ---------- 小道具 ----------
 const $ = (s, r = document) => r.querySelector(s);
@@ -92,10 +93,14 @@ const DB = {
 // ---------- 状態 ----------
 const S = {
   works: [],
-  settings: { theme: 'auto', fontSize: 'm', lastWork: null, lastBackup: null },
+  settings: defaultSettings(),
   ui: { view: 'cards', order: 'story', filter: 'all', fsTab: 'open', matTab: 'chars', memoSel: null, q: '' },
 };
 let R = { name: 'works' };
+
+function defaultSettings() {
+  return { theme: 'auto', fontSize: 'm', lastWork: null, lastBackup: null, sync: { enabled: false, folderId: null, files: {}, deleted: {}, lastSync: null } };
+}
 
 function newWork(title) {
   const t = Date.now();
@@ -136,6 +141,7 @@ function normalize(w) {
 function touch(w) {
   w.updatedAt = Date.now();
   DB.putWork(w).catch(() => toast('保存に失敗しました。空き容量を確認してください'));
+  if (SYNC) SYNC.changed();
 }
 function saveSettings() { DB.setMeta('settings', S.settings).catch(() => {}); }
 function applySettings() {
@@ -226,6 +232,7 @@ function worksView() {
       <a class="grow stack" style="text-decoration:none;color:inherit;gap:6px" href="${wh(w, 'memo')}">
         <span class="row between"><span class="h" style="overflow-wrap:anywhere">${esc(w.title)}</span><span class="sub" style="flex:0 0 auto">${fmtDate(w.updatedAt)}</span></span>
         <span class="chips"><span class="chip">${w.scenes.length}シーン</span><span class="chip">メモ ${w.memos.length}</span>${fs}</span>
+        ${SYNC && SYNC.enabled ? `<span class="sub ${SYNC.isDirty(w) ? 'warn-text' : ''}">${SYNC.isDirty(w) ? '未同期の変更があります' : 'ドライブと同期済み'}</span>` : ''}
       </a>
       <button class="icon-btn" data-act="workMenu" data-id="${w.id}" aria-label="${esc(w.title)}の操作">${ic('more')}</button>
     </div>`;
@@ -260,7 +267,8 @@ function workShell() {
   return `<div class="shell work">
     <header class="bar">
       <a class="bar-title" href="${backTo}" aria-label="${backLabel}">${ic('back', 20)}
-        <span class="txt"><span class="name">${esc(w.title)}</span><span class="sub">${DB.db ? 'この端末に保存済み' : '一時保存（閉じると消えます）'}</span></span></a>
+        <span class="txt"><span class="name">${esc(w.title)}</span><span class="sub" id="sync-status">${!DB.db ? '一時保存（閉じると消えます）' : SYNC ? esc(SYNC.label(w)) : 'この端末に保存済み'}</span></span></a>
+      ${SYNC && SYNC.enabled ? `<button class="btn small line" id="sync-reconnect" data-act="syncConnect" ${SYNC.state === 'needauth' ? '' : 'hidden'}>再接続</button>` : ''}
       <a class="icon-btn" href="${wh(w, 'search')}" aria-label="検索">${ic('search')}</a>
     </header>
     <nav class="tabs" aria-label="メイン">
@@ -557,17 +565,34 @@ function searchView(w) {
 }
 
 // ---------- 設定 ----------
+function syncCard() {
+  const head = '<span style="font-weight:700">Googleドライブと同期</span>';
+  if (!SYNC || !SYNC.available) {
+    return `<section class="card stack">${head}
+      <p class="note">${PREVIEW ? '試用ページでは使えません。' : 'まだ準備ができていません（Googleとの接続設定が未登録です）。'}下の「ファイルに保存」で端末間の受け渡しとバックアップができます。</p></section>`;
+  }
+  const s = S.settings.sync;
+  if (!SYNC.enabled) {
+    return `<section class="card stack">${head}
+      <p class="sub">あなたのGoogleドライブに「プロット帳」フォルダを作り、作品を保存します。スマホとPCで同じ作品を使えます。</p>
+      <p class="sub">このアプリが作ったファイルにだけアクセスします。ドライブのほかのファイルは見えません。</p>
+      <button class="btn primary" data-act="syncConnect">Googleドライブに接続</button></section>`;
+  }
+  const stateText = { syncing: '同期中…', needauth: '停止中（再接続が必要です）', error: `失敗（${esc(SYNC.error)}）`, offline: 'オフライン', idle: SYNC.isDirty() ? '未同期の変更あり' : '同期済み' }[SYNC.state] || '';
+  return `<section class="card stack">${head}
+    <dl class="kv"><dt>状態</dt><dd>${stateText}</dd><dt>前回</dt><dd>${fmtDate(s.lastSync)}</dd><dt>保存先</dt><dd>マイドライブ ／ プロット帳</dd></dl>
+    <p class="sub">編集すると少しあとに自動で同期します。約1時間ごとにGoogleへの再接続を求められることがあります。</p>
+    <div class="row"><button class="btn line grow" data-act="${SYNC.state === 'needauth' ? 'syncConnect' : 'syncNow'}">${SYNC.state === 'needauth' ? '再接続' : '今すぐ同期'}</button><button class="btn grow" data-act="syncOff">接続を解除</button></div></section>`;
+}
 function settingsView() {
+  if (SYNC) SYNC.preload();
   const st = S.settings;
   const o = (v, label, cur) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${label}</option>`;
   return `<div class="shell">
     <header class="bar"><a class="icon-btn" href="#/works" aria-label="作品一覧に戻る">${ic('back')}</a><h1 class="grow" style="padding-left:0">設定</h1></header>
     <main class="narrow">
       <h2 class="sec">同期</h2>
-      <section class="card stack">
-        <span style="font-weight:700">Googleドライブと同期</span>
-        <p class="note">まだ使えません。次の版で対応する予定です。それまでは下の「ファイルに保存」で端末間の受け渡しとバックアップができます。</p>
-      </section>
+      ${syncCard()}
       <h2 class="sec">バックアップ</h2>
       <section class="card stack">
         <div class="row"><button class="btn grow" data-act="exportAll">ファイルに保存</button><button class="btn grow" data-act="importFile">ファイルから復元</button></div>
@@ -581,7 +606,7 @@ function settingsView() {
       </section>
       <h2 class="sec">データ</h2>
       <button class="btn danger" data-act="wipe">この端末のデータをすべて消す</button>
-      <p class="sub">消す前に「ファイルに保存」をおすすめします。</p>
+      <p class="sub">消す前に「ファイルに保存」をおすすめします。ドライブ上のファイルは消えません。</p>
     </main>
   </div>`;
 }
@@ -785,6 +810,7 @@ const actions = {
     if (r === 'del' && await confirmDlg(`「${w.title}」を削除しますか？元に戻せません。`)) {
       S.works = S.works.filter((x) => x.id !== w.id);
       await DB.delWork(w.id);
+      if (SYNC) SYNC.deleted(w.id);
       render();
     }
   },
@@ -800,10 +826,18 @@ const actions = {
     if (!await confirmDlg('この端末の全作品と設定を消しますか？元に戻せません。', 'すべて消す')) return;
     await DB.clear();
     S.works = [];
-    S.settings = { theme: 'auto', fontSize: 'm', lastWork: null, lastBackup: null };
+    S.settings = defaultSettings();
+    if (SYNC) SYNC.reset();
     applySettings();
     go('#/works');
     toast('すべて消しました');
+  },
+  async syncConnect() { await SYNC.connect(); render(); },
+  async syncNow() { if (await SYNC.run(true)) toast('同期しました'); },
+  async syncOff() {
+    if (!await confirmDlg('ドライブとの接続を解除しますか？端末内の作品とドライブ上のファイルはそのまま残ります。', '解除する')) return;
+    SYNC.disconnect();
+    render();
   },
   async quickMemo() {
     const t = await ask('メモを追加', '', '思いついたことを書く', true);
@@ -1106,6 +1140,7 @@ window.addEventListener('hashchange', render);
     S.works = (await DB.allWorks()).map(normalize);
     const st = await DB.getMeta('settings');
     if (st) Object.assign(S.settings, st);
+    S.settings.sync = Object.assign(defaultSettings().sync, S.settings.sync);
   } catch (e) {
     console.error(e);
   }
@@ -1114,6 +1149,7 @@ window.addEventListener('hashchange', render);
     if (PREVIEW) memHash = `#/w/${S.settings.lastWork}/memo`; else location.hash = `#/w/${S.settings.lastWork}/memo`;
   }
   render();
+  if (SYNC) SYNC.start();
   if (!PREVIEW && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }

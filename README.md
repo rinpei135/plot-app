@@ -16,6 +16,8 @@ python3 -m http.server 8000
 - `index.html` 起動ページ
 - `app.js` アプリ本体（画面・保存・書き出し）
 - `styles.css` 見た目（ライト／ダーク）
+- `sync.js` Googleドライブ同期（1作品＝1ファイルを利用者自身のドライブに保存）
+- `config.js` 設定。`googleClientId` にOAuthクライアントIDを入れると同期が有効になる
 - `sw.js` オフライン用。ファイルを更新したら `CACHE` の番号を上げる
 - `manifest.webmanifest`, `icons/` ホーム画面追加用（アイコンは仮）
 - `preview.html` 埋め込み試用ページ用の入口（URL書き換えとファイル保存を使わない）
@@ -25,7 +27,22 @@ python3 -m http.server 8000
 作品は端末のIndexedDBに「1作品＝1つのJSON」で保存します。サーバーには送りません。
 設定の「ファイルに保存」で全作品をJSONに書き出せます。
 
-## 未対応
+## Googleドライブ同期
 
-- Googleドライブ同期
+`config.js` の `googleClientId` が空の間は無効です。有効にする手順：
+
+1. Google Cloud コンソールでプロジェクトを作り、Google Drive API を有効にする
+2. OAuth同意画面を設定し、スコープに `https://www.googleapis.com/auth/drive.file` を追加する
+3. 認証情報で「OAuth クライアントID（ウェブアプリケーション）」を作り、「承認済みのJavaScript生成元」に公開URLのオリジン（例：`https://rinpei135.github.io`）を登録する
+4. 発行されたクライアントIDを `config.js` に書く
+
+同期の決まりごと：
+
+- 権限は `drive.file`（このアプリが作ったファイルだけ）。サーバーは経由しない
+- 両方の端末で編集されていた場合は新しい方を採用し、古い方を「（競合コピー）」として残す
+- 削除はドライブ上のファイルに「削除済み」の印を付けて伝える（ファイル自体は残る）
+- ドライブ上でファイルが見当たらないだけでは端末の作品を消さない（上げ直す）
+- アクセストークンは約1時間で切れ、再接続を求める
+
+## 未対応
 - PC版でメモをタイムラインへドラッグしてシーン化する操作

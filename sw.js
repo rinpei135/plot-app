@@ -1,7 +1,7 @@
 // オフラインでも開けるように、アプリ本体のファイルを端末に保存する。
 // ファイルを更新したら CACHE の番号を上げること。
-const CACHE = 'plotapp-v1';
-const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-maskable.svg'];
+const CACHE = 'plotapp-v2';
+const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'sync.js', 'config.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-maskable.svg'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
