@@ -3,7 +3,7 @@
    1作品 = 1つのJSONオブジェクトとして IndexedDB に保存する。 */
 
 const APP = 'plotapp';
-const FORMAT = 1;
+const FORMAT = 2; // 2: 伏線が複数のシーンを持てる・シーンに行き先（分岐）を持てる
 // 試用ページ（埋め込み表示）では、URLの書き換えとファイル保存が使えないため代わりの動きをする。
 const PREVIEW = !!window.PLOT_PREVIEW;
 let memHash = '';
@@ -51,6 +51,7 @@ const ICONS = {
   sliders: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
   grip: '<circle cx="9" cy="6" r="1.3"/><circle cx="15" cy="6" r="1.3"/><circle cx="9" cy="12" r="1.3"/><circle cx="15" cy="12" r="1.3"/><circle cx="9" cy="18" r="1.3"/><circle cx="15" cy="18" r="1.3"/>',
   out: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
 };
 const ic = (name, size = 22) =>
   `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
@@ -103,7 +104,7 @@ const DB = {
 const S = {
   works: [],
   settings: defaultSettings(),
-  ui: { view: 'cards', order: 'story', filter: 'all', zoom: false, fsTab: 'open', matTab: 'chars', memoSel: null, lastScene: null, q: '' },
+  ui: { view: 'cards', order: 'story', filter: [], zoom: false, dense: false, fresh: null, nextOpen: false, fsTab: 'open', matTab: 'chars', memoSel: null, lastScene: null, q: '' },
 };
 let R = { name: 'works' };
 
@@ -152,6 +153,7 @@ function normalize(w) {
   const placeIds = new Set(w.places.map((c) => c.id));
   w.scenes.forEach((s, i) => {
     for (const f of ['title', 'summary', 'time', 'note']) s[f] = str(s[f]);
+    s.next = (Array.isArray(s.next) ? s.next : []).filter(isObj);
     s.chapterId = ref('chapters', s.chapterId);
     s.povId = ref('chars', s.povId);
     s.placeId = ref('places', s.placeId);
@@ -162,13 +164,20 @@ function normalize(w) {
     if (!placeIds.has(s.placeId)) s.placeId = null;
   });
   const scIds = new Set(w.scenes.map((s) => s.id));
+  w.scenes.forEach((s) => {
+    s.next = s.next.map((x) => ({ id: okId(x.id) ? x.id : uid(), label: str(x.label), cond: str(x.cond), toSceneId: ref('scenes', x.toSceneId) })).filter((x) => scIds.has(x.toSceneId));
+  });
+  // 伏線は「張る」「回収」とも複数のシーンを持てる。古い形式（1つずつ）はここで移す。
+  const ids = (arr, one) => [...new Set([...(Array.isArray(arr) ? arr : []), one].map((v) => ref('scenes', v)).filter((v) => scIds.has(v)))];
   w.foreshadows.forEach((f) => {
     f.title = str(f.title);
+    f.note = str(f.note);
+    f.kind = KINDS.includes(f.kind) ? f.kind : KINDS[0];
     f.hold = !!f.hold;
-    f.plantSceneId = ref('scenes', f.plantSceneId);
-    f.payoffSceneId = ref('scenes', f.payoffSceneId);
-    if (!scIds.has(f.plantSceneId)) f.plantSceneId = null;
-    if (!scIds.has(f.payoffSceneId)) f.payoffSceneId = null;
+    f.plantSceneIds = ids(f.plantSceneIds, f.plantSceneId);
+    f.payoffSceneIds = ids(f.payoffSceneIds, f.payoffSceneId);
+    delete f.plantSceneId;
+    delete f.payoffSceneId;
   });
   return w;
 }
@@ -190,7 +199,13 @@ const storyScenes = (w) => w.chapters.flatMap((c) => w.scenes.filter((s) => s.ch
 const numMap = (w) => new Map(storyScenes(w).map((s, i) => [s.id, i + 1]));
 const byId = (arr, id) => arr.find((x) => x.id === id) || null;
 const sceneTitle = (s) => s.title || '無題のシーン';
-const fsStatus = (f) => (f.payoffSceneId ? 'done' : f.hold ? 'hold' : 'open');
+const KINDS = ['伏線', '手がかり', 'ミスリード', 'フラグ'];
+const STATUS = { open: '未回収', done: '回収済み', hold: '保留' };
+const fsStatus = (f) => (f.payoffSceneIds.length ? 'done' : f.hold ? 'hold' : 'open');
+const newFs = (title, plantId) => ({ id: uid(), title, kind: KINDS[0], note: '', plantSceneIds: plantId ? [plantId] : [], payoffSceneIds: [], hold: false });
+// 回収が、最初に張ったシーンより前（語る順）にあるか
+const fsLate = (f, nums) => f.plantSceneIds.length && f.payoffSceneIds.length
+  && Math.min(...f.payoffSceneIds.map((id) => nums.get(id))) < Math.min(...f.plantSceneIds.map((id) => nums.get(id)));
 const openCount = (w) => w.foreshadows.filter((f) => fsStatus(f) === 'open').length;
 const NO_TIME = '日時未設定';
 const timeGroup = (s) => (s.time || '').trim().split(/\s+/)[0] || NO_TIME;
@@ -269,25 +284,46 @@ function sortByTime(w) {
 }
 const sceneLabel = (w, s, nums) => `${(nums || numMap(w)).get(s.id)}. ${sceneTitle(s)}`;
 
+// 絞り込みは複数選べる。視点はどれかに当てはまればよく、「未回収あり」はそれに重ねて絞る。
 function matchFilter(w, s) {
   const f = S.ui.filter;
-  if (f === 'all') return true;
-  if (f === 'open') return w.foreshadows.some((x) => x.plantSceneId === s.id && fsStatus(x) !== 'done');
-  if (f.startsWith('pov:')) return s.povId === f.slice(4);
+  const povs = f.filter((x) => x.startsWith('pov:')).map((x) => x.slice(4));
+  if (povs.length && !povs.includes(s.povId)) return false;
+  if (f.includes('open') && !w.foreshadows.some((x) => x.plantSceneIds.includes(s.id) && fsStatus(x) === 'open')) return false;
   return true;
 }
 
 function removeScene(w, id) {
   w.scenes = w.scenes.filter((s) => s.id !== id);
+  w.scenes.forEach((s) => { s.next = s.next.filter((x) => x.toSceneId !== id); });
   w.foreshadows.forEach((f) => {
-    if (f.plantSceneId === id) f.plantSceneId = null;
-    if (f.payoffSceneId === id) f.payoffSceneId = null;
+    f.plantSceneIds = f.plantSceneIds.filter((x) => x !== id);
+    f.payoffSceneIds = f.payoffSceneIds.filter((x) => x !== id);
   });
+}
+// 語る順でシーンを1つ前後へ動かす。章の端では隣の章へ移る。
+function moveStory(w, s, dir) {
+  const order = storyScenes(w);
+  const t = order[order.indexOf(s) + dir];
+  const ci = w.chapters.findIndex((c) => c.id === s.chapterId);
+  const at = w.scenes.indexOf(s);
+  w.scenes.splice(at, 1);
+  if (t && t.chapterId === s.chapterId) w.scenes.splice(w.scenes.indexOf(t) + (dir > 0 ? 1 : 0), 0, s);
+  else if (w.chapters[ci + dir]) placeInChapter(w, s, w.chapters[ci + dir].id, dir > 0);
+  else { w.scenes.splice(at, 0, s); return false; }
+  return true;
+}
+function placeInChapter(w, s, chapterId, atStart) {
+  const i = w.scenes.indexOf(s);
+  if (i >= 0) w.scenes.splice(i, 1);
+  s.chapterId = chapterId;
+  const first = w.scenes.findIndex((x) => x.chapterId === chapterId);
+  if (atStart && first >= 0) w.scenes.splice(first, 0, s); else w.scenes.push(s);
 }
 function addScene(w, chapterId, fields = {}) {
   const s = {
     id: uid(), chapterId: chapterId || w.chapters[w.chapters.length - 1].id, title: '', summary: '', povId: null, placeId: null,
-    time: '', charIds: [], note: '', timeIndex: w.scenes.reduce((m, x) => Math.max(m, x.timeIndex), -1) + 1, ...fields,
+    time: '', charIds: [], note: '', next: [], timeIndex: w.scenes.reduce((m, x) => Math.max(m, x.timeIndex), -1) + 1, ...fields,
   };
   w.scenes.push(s);
   return s;
@@ -324,6 +360,14 @@ function render() {
   const old = $('main');
   if (old && app.dataset.route) scrollPos.set(app.dataset.route, [old.scrollTop, old.scrollLeft]);
   R = parse();
+  const fr = S.ui.fresh;
+  if (fr && !(R.name === 'scene' && R.w && R.w.id === fr.w && R.a === fr.s)) {
+    S.ui.fresh = null;
+    const fw = byId(S.works, fr.w), fs = fw && byId(fw.scenes, fr.s);
+    const blank = fs && !fs.title && !fs.summary && !fs.time && !fs.note && !fs.povId && !fs.placeId && !fs.charIds.length && !fs.next.length
+      && !fw.foreshadows.some((f) => f.plantSceneIds.includes(fs.id) || f.payoffSceneIds.includes(fs.id));
+    if (blank) { removeScene(fw, fs.id); touch(fw); }
+  }
   const key = getHash();
   const same = app.dataset.route === key;
   if (!same && R.w && R.a) {
@@ -401,9 +445,10 @@ function workShell() {
   return `<div class="shell work">
     <header class="bar">
       <a class="bar-title" href="${backTo}" aria-label="${backLabel}">${ic('back', 20)}
-        <span class="txt"><span class="name">${esc(w.title)}</span><span class="sub" id="sync-status">${!DB.db ? '一時保存（閉じると消えます）' : SYNC ? esc(SYNC.label(w)) : 'この端末に保存済み'}</span></span></a>
+        <span class="txt"><h1 class="name">${esc(w.title)}</h1><span class="sub" id="sync-status">${!DB.db ? '一時保存（閉じると消えます）' : SYNC ? esc(SYNC.label(w)) : 'この端末に保存済み'}</span></span></a>
       ${SYNC && SYNC.enabled ? `<button class="btn small line" id="sync-reconnect" data-act="syncConnect" ${SYNC.state === 'needauth' ? '' : 'hidden'}>再接続</button>` : ''}
       <a class="icon-btn" href="${wh(w, 'search')}" aria-label="検索">${ic('search')}</a>
+      <button class="icon-btn" data-act="workMore" aria-label="書き出しと設定">${ic('more')}</button>
     </header>
     <nav class="tabs" aria-label="メイン">
       ${tabLink('memo', 'メモ', 'memo', w.memos.length ? ` ${w.memos.length}` : '')}
@@ -415,7 +460,7 @@ function workShell() {
     </nav>
     ${body.main}
     ${body.composer || ''}
-    ${R.name === 'memo' || R.name === 'search' ? '' : `<button class="fab" data-act="quickMemo" aria-label="メモを追加">${ic('memo', 24)}</button>`}
+    ${R.name === 'memo' || R.name === 'search' ? '' : `<button class="fab" data-act="quickMemo" aria-label="メモを追加">${ic('plus', 20)}<span>メモ</span></button>`}
   </div>`;
 }
 
@@ -431,6 +476,7 @@ function memoView(w) {
         <button class="btn" data-act="memoTo" data-to="char" data-id="${m.id}">キャラにする</button>
         <button class="btn" data-act="memoTo" data-to="fs" data-id="${m.id}">伏線にする</button>
       </div>
+      <p class="sub">変えると、このメモは一覧から消えます（直後なら元に戻せます）。</p>
       <div class="row" style="margin-top:8px"><button class="btn small grow" data-act="memoEdit" data-id="${m.id}">書き直す</button><button class="btn small danger grow" data-act="memoDel" data-id="${m.id}">削除</button></div>` : ''}
     </article>`;
   }).join('');
@@ -446,28 +492,38 @@ function memoView(w) {
 }
 
 // ---------- 構成 ----------
-function sceneChips(w, s, extra = '') {
+function sceneChips(w, s, nums, extra = '') {
   const pov = byId(w.chars, s.povId);
-  const plant = w.foreshadows.filter((f) => f.plantSceneId === s.id).length;
-  const pay = w.foreshadows.filter((f) => f.payoffSceneId === s.id).length;
-  return `<span class="chips">${extra}${pov ? `<span class="chip">視点 ${esc(pov.name)}</span>` : ''}${plant ? `<span class="chip plant">張る ${plant}</span>` : ''}${pay ? `<span class="chip pay">回収 ${pay}</span>` : ''}</span>`;
+  const plant = w.foreshadows.filter((f) => f.plantSceneIds.includes(s.id)).length;
+  const pay = w.foreshadows.filter((f) => f.payoffSceneIds.includes(s.id)).length;
+  const next = s.next.length && nums ? `<span class="chip">→ ${[...new Set(s.next.map((x) => nums.get(x.toSceneId)))].join('・')}</span>` : '';
+  return `<span class="chips">${extra}${pov ? `<span class="chip">視点 ${esc(pov.name)}</span>` : ''}${plant ? `<span class="chip plant" title="このシーンで張る伏線の数">張る ${plant}</span>` : ''}${pay ? `<span class="chip pay" title="このシーンで回収する伏線の数">回収 ${pay}</span>` : ''}${next}</span>`;
 }
 function sceneCard(w, s, nums, drag, timeMode) {
   const ch = byId(w.chapters, s.chapterId);
+  const where = [s.time, (byId(w.places, s.placeId) || {}).name].filter(Boolean).join(' ・ ');
   const head = timeMode
     ? `<span class="t">${esc(sceneTitle(s))}</span><span class="s">${esc([s.time, `語る順 ${nums.get(s.id)}`, ch ? ch.title : ''].filter(Boolean).join(' ・ '))}</span>`
-    : `<span class="t">${nums.get(s.id)}. ${esc(sceneTitle(s))}</span>${s.summary ? `<span class="s">${esc(s.summary)}</span>` : ''}`;
+    : `<span class="t">${nums.get(s.id)}. ${esc(sceneTitle(s))}</span>${s.summary ? `<span class="s">${esc(s.summary)}</span>` : ''}${where ? `<span class="s w">${esc(where)}</span>` : ''}`;
   return `<div class="card scene ${drag ? '' : 'nodrag'} ${S.ui.lastScene === s.id ? 'last' : ''}" data-scene-card="${s.id}">
-    ${drag ? `<button class="handle" data-handle aria-label="${esc(sceneTitle(s))}を並べ替える">${ic('grip', 20)}</button>` : ''}
-    <a class="scene-link" href="${wh(w, 'scene/' + s.id)}">${head}${sceneChips(w, s)}</a>
+    ${drag ? `<button class="handle" data-handle aria-label="${esc(sceneTitle(s))}を並べ替える（上下の矢印キーでも動かせます）">${ic('grip', 20)}</button>` : ''}
+    <a class="scene-link" href="${wh(w, 'scene/' + s.id)}">${head}${sceneChips(w, s, nums)}</a>
   </div>`;
 }
 function structureView(w) {
   const ui = S.ui;
   const nums = numMap(w);
   const povs = [...new Set(w.scenes.map((s) => s.povId).filter(Boolean))].map((id) => byId(w.chars, id)).filter(Boolean);
-  if (ui.filter.startsWith('pov:') && !povs.some((c) => 'pov:' + c.id === ui.filter)) ui.filter = 'all';
-  const pill = (v, label) => `<button class="pill" data-act="filter" data-v="${v}" aria-pressed="${ui.filter === v}">${esc(label)}</button>`;
+  ui.filter = ui.filter.filter((v) => v === 'open' || povs.some((c) => 'pov:' + c.id === v));
+  const pill = (v, label) => `<button class="pill" data-act="filter" data-v="${v}" aria-pressed="${v === 'all' ? !ui.filter.length : ui.filter.includes(v)}">${esc(label)}</button>`;
+  if (!w.scenes.length) {
+    // 最初の画面は、切り替えを並べずに「何をする場所か」だけを見せる
+    return { main: `<main class="narrow">
+      <div class="empty stack"><p>ここに物語の場面（シーン）を並べていきます。</p>
+        <p class="sub">1つのシーンは「誰が・どこで・何をするか」のひとまとまりです。あとから順番を入れ替えたり、章に分けたりできます。</p></div>
+      <button class="btn primary big" data-act="sceneAdd" data-id="${w.chapters[0].id}">最初のシーンを追加</button>
+    </main>` };
+  }
   const tl = ui.view === 'timeline';
   const controls = `${tl ? '<div class="tl-ctl">' : ''}
     <div class="seg" role="group" aria-label="表示の切り替え">
@@ -479,9 +535,10 @@ function structureView(w) {
         <button data-act="order" data-v="story" aria-pressed="${ui.order === 'story'}">語る順</button>
         <button data-act="order" data-v="time" aria-pressed="${ui.order === 'time'}">作中の時間順</button>
       </div></div>
-    <div class="pills" role="group" aria-label="絞り込み">${pill('all', 'すべて')}${povs.map((c) => pill('pov:' + c.id, '視点 ' + c.name)).join('')}${pill('open', '未回収あり')}</div>
+    <p class="sub">${ui.order === 'time' ? '作中の時間順＝物語の中で出来事が起きた順です。回想などを時系列で確かめられます。' : '語る順＝読者（プレイヤー）に見せる順です。'}</p>
+    <div class="pills" role="group" aria-label="絞り込み">${pill('all', 'すべて')}${povs.map((c) => pill('pov:' + c.id, '視点 ' + c.name)).join('')}${pill('open', '未回収の伏線あり')}${tl ? '' : `<button class="pill" data-act="dense" aria-pressed="${ui.dense}">行を詰める</button>`}</div>
     ${tl ? `<div class="row"><button class="pill" data-act="zoom" aria-pressed="${ui.zoom}">縮小して全体を見る</button></div></div>` : ''}`;
-  const drag = ui.filter === 'all';
+  const drag = !ui.filter.length;
   let body;
   if (ui.view === 'timeline') body = timelineHtml(w, nums);
   else if (ui.order === 'time') {
@@ -511,7 +568,7 @@ function structureView(w) {
       </section>`;
     }).join('') + '<button class="btn" data-act="chAdd">章を追加</button>';
   }
-  return { main: `<main class="${tl ? 'wide' : 'narrow'}">${controls}${body}</main>` };
+  return { main: `<main class="${tl ? 'wide' : 'narrow'} ${ui.dense && !tl ? 'dense' : ''}">${controls}${body}</main>` };
 }
 
 function timelineHtml(w, nums) {
@@ -546,21 +603,23 @@ function timelineHtml(w, nums) {
     });
     row++;
   }
-  const fss = w.foreshadows.filter((f) => colOf.has(f.plantSceneId));
+  const fss = w.foreshadows.filter((f) => f.plantSceneIds.some((id) => colOf.has(id)));
   if (fss.length) {
-    out += `<div class="tl-sec" style="grid-column:1/${cols.length + 2};grid-row:${row}">伏線（張る → 回収）</div>`;
+    out += `<div class="tl-sec" style="grid-column:1/${cols.length + 2};grid-row:${row}"><span>伏線（張る → 回収）</span></div>`;
     row++;
     for (const f of fss) {
-      const a = colOf.get(f.plantSceneId);
-      const done = fsStatus(f) === 'done';
-      // 回収シーンが絞り込みで隠れているときは、線を右端まで点線で伸ばして「表示外」と書く
-      const payIn = done && colOf.has(f.payoffSceneId);
-      const b = payIn ? colOf.get(f.payoffSceneId) : cols.length - 1;
-      const lo = Math.min(a, b), hi = Math.max(a, b);
-      const pn = nums.get(f.plantSceneId), qn = nums.get(f.payoffSceneId);
-      const endLabel = done ? (payIn ? `回収 ${qn}` : `回収 ${qn}（表示外）`) : f.hold ? '保留' : '未回収';
+      const st = fsStatus(f);
+      const pc = f.plantSceneIds.filter((id) => colOf.has(id));
+      const qc = f.payoffSceneIds.filter((id) => colOf.has(id));
+      const hidden = f.payoffSceneIds.filter((id) => !colOf.has(id)); // 絞り込みで隠れている回収先
+      const all = [...pc, ...qc].map((id) => colOf.get(id));
+      const toEnd = st !== 'done' || hidden.length > 0; // 行き先が見えていない線は右端まで点線で伸ばす
+      const lo = Math.min(...all), hi = toEnd ? cols.length - 1 : Math.max(...all);
+      const mark = (id, cls, word) => `<span class="tl-mark ${cls}" style="grid-column:${colOf.get(id) + 2};grid-row:${row}">${zoom ? nums.get(id) : `${word} ${nums.get(id)}`}</span>`;
       out += `<a class="tl-label small" href="${wh(w, 'foreshadow/' + f.id)}" style="grid-column:1;grid-row:${row};text-decoration:none;color:inherit">${esc(f.title)}</a>`;
-      out += `<div class="tl-bar ${payIn ? '' : 'open'} ${a > b ? 'rev' : ''}" style="grid-column:${lo + 2}/${hi + 3};grid-row:${row}"><span class="p a">${zoom ? pn : `張る ${pn}`}</span><span class="ln"></span><span class="p b">${zoom && payIn ? qn : endLabel}</span></div>`;
+      out += `<div class="tl-line ${toEnd ? 'open' : ''}" style="grid-column:${lo + 2}/${hi + 3};grid-row:${row}"></div>`;
+      out += pc.map((id) => mark(id, 'a', '張る')).join('') + qc.map((id) => mark(id, 'b', '回収')).join('');
+      if (toEnd) out += `<span class="tl-mark e" style="grid-column:${cols.length + 1};grid-row:${row}">${hidden.length ? `回収 ${hidden.map((id) => nums.get(id)).join('・')}（表示外）` : STATUS[st]}</span>`;
       row++;
     }
   }
@@ -578,19 +637,26 @@ function sceneView(w) {
   const oi = order.indexOf(s);
   const navBtn = (x, label) => (x ? `<a class="btn small grow" href="${wh(w, 'scene/' + x.id)}">${label}</a>` : '<span class="grow"></span>');
   const opt = (arr, cur, none) => `<option value="">${none}</option>${arr.map((x) => `<option value="${x.id}" ${x.id === cur ? 'selected' : ''}>${esc(x.name || '名前未設定')}</option>`).join('')}<option value="__new">＋ 新しく追加…</option>`;
-  const plant = w.foreshadows.filter((f) => f.plantSceneId === s.id);
-  const pay = w.foreshadows.filter((f) => f.payoffSceneId === s.id);
+  const plant = w.foreshadows.filter((f) => f.plantSceneIds.includes(s.id));
+  const pay = w.foreshadows.filter((f) => f.payoffSceneIds.includes(s.id));
+  const labels = (ids) => ids.map((id) => sceneLabel(w, byId(w.scenes, id), nums)).join('、');
   const fsRow = (f, role) => {
-    const other = role === 'plant' ? byId(w.scenes, f.payoffSceneId) : byId(w.scenes, f.plantSceneId);
     const txt = role === 'plant'
-      ? (other ? `回収：${esc(sceneLabel(w, other, nums))}` : f.hold ? '保留中' : '<span class="warn-text">回収先が未設定</span>')
-      : (other ? `張った場面：${esc(sceneLabel(w, other, nums))}` : '張った場面が未設定');
+      ? (f.payoffSceneIds.length ? `回収：${esc(labels(f.payoffSceneIds))}` : f.hold ? '保留中' : '<span class="warn-text">回収先が未設定</span>')
+      : (f.plantSceneIds.length ? `張った場面：${esc(labels(f.plantSceneIds))}` : '張った場面が未設定');
     return `<div class="card fs-item"><span class="chip ${role === 'plant' ? 'plant' : 'pay'}">${role === 'plant' ? '張る' : '回収'}</span>
       <div class="grow stack" style="gap:0"><span style="font-weight:600;overflow-wrap:anywhere">${esc(f.title)}</span><span class="sub">${txt}</span></div>
       <button class="btn small" data-act="fsUnlink" data-id="${f.id}" data-role="${role}">外す</button></div>`;
   };
+  const incoming = order.filter((x) => x.next.some((y) => y.toSceneId === s.id));
+  const nextRows = s.next.map((x) => {
+    const to = byId(w.scenes, x.toSceneId);
+    return `<div class="row"><div class="grow stack" style="gap:0"><span style="font-weight:600;overflow-wrap:anywhere">${x.label ? esc(x.label) : '<span class="sub">（選択肢の文なし）</span>'}</span>
+      <a class="sub" href="${wh(w, 'scene/' + to.id)}">→ ${esc(sceneLabel(w, to, nums))}</a>${x.cond ? `<span class="sub">条件：${esc(x.cond)}</span>` : ''}</div>
+      <button class="btn small" data-act="nextEdit" data-id="${x.id}">直す</button><button class="btn small" data-act="nextDel" data-id="${x.id}">外す</button></div>`;
+  }).join('');
   return { main: `<main class="narrow">
-    <p class="sub">${esc((byId(w.chapters, s.chapterId) || {}).title || '')} ・ 語る順 ${nums.get(s.id)}</p>
+    <p class="sub">${esc((byId(w.chapters, s.chapterId) || {}).title || '')} ・ 語る順 ${nums.get(s.id)} ・ 入力した内容はそのまま保存されます</p>
     <div class="field"><label class="label" for="f-title">タイトル</label><input id="f-title" data-chg="scene" data-k="title" value="${esc(s.title)}" placeholder="無題のシーン" style="font-weight:700"></div>
     <div class="field"><label class="label" for="f-sum">要約</label><textarea id="f-sum" rows="3" data-chg="scene" data-k="summary" placeholder="このシーンで何が起きるか">${esc(s.summary)}</textarea></div>
     <div class="grid2">
@@ -601,43 +667,81 @@ function sceneView(w) {
     </div>
     <div class="stack"><span class="label">登場キャラ</span>
       <div class="row wrap">${w.chars.map((c) => `<button class="toggle-chip" data-act="toggleChar" data-id="${c.id}" aria-pressed="${s.charIds.includes(c.id)}">${esc(c.name || '名前未設定')}</button>`).join('')}
-        <button class="toggle-chip" style="border-style:dashed" data-act="charQuick">追加</button></div></div>
+        <button class="toggle-chip" style="border-style:dashed" data-act="charQuick">追加</button></div>
+      <span class="sub">視点キャラ＝この場面を誰の目で語るか。登場キャラ＝この場面に出てくる人（視点キャラも含みます）。</span></div>
     <div class="stack"><span class="label">このシーンの伏線</span>
       ${plant.map((f) => fsRow(f, 'plant')).join('')}${pay.map((f) => fsRow(f, 'pay')).join('')}
-      <div class="row"><button class="btn grow" data-act="fsPlantHere">ここで伏線を張る</button><button class="btn grow" data-act="fsPayHere">ここで回収する</button></div></div>
+      <div class="row"><button class="btn grow" data-act="fsPlantHere">ここで伏線を張る</button><button class="btn grow" data-act="fsPayHere">ここで回収する</button></div>
+      ${plant.length || pay.length ? '' : '<span class="sub">張る＝あとで効いてくる手がかりや謎を置くこと。回収＝その答えや意味を見せること。</span>'}</div>
     <div class="field"><label class="label" for="f-note">メモ</label><textarea id="f-note" rows="3" data-chg="scene" data-k="note" placeholder="自由に書けます">${esc(s.note)}</textarea></div>
+    <details class="card next-box" data-toggle="nextOpen" ${s.next.length || incoming.length || S.ui.nextOpen ? 'open' : ''}>
+      <summary>分岐・行き先（ゲーム向け）${s.next.length ? ` ${s.next.length}` : ''}</summary>
+      <div class="stack" style="margin-top:10px">
+        <span class="sub">選択肢や条件によって次に進むシーンを書いておけます。一本道の物語では使わなくてかまいません。</span>
+        ${nextRows}
+        ${incoming.length ? `<span class="sub">ここへ来るシーン：${incoming.map((x) => `<a href="${wh(w, 'scene/' + x.id)}">${esc(sceneLabel(w, x, nums))}</a>`).join('、')}</span>` : ''}
+        <button class="btn" data-act="nextAdd">行き先を追加</button>
+      </div>
+    </details>
     <div class="row">${navBtn(order[oi - 1], '前のシーンへ')}${navBtn(order[oi + 1], '次のシーンへ')}</div>
+    <div class="row"><a class="btn grow" href="${wh(w, 'structure')}">一覧に戻る</a><button class="btn grow" data-act="sceneMove">移動・複製</button></div>
     <button class="btn danger" data-act="sceneDel">このシーンを削除</button>
   </main>` };
 }
 
 // ---------- 伏線 ----------
+function fsTable(w, nums) {
+  const first = (f) => (f.plantSceneIds.length ? Math.min(...f.plantSceneIds.map((id) => nums.get(id))) : Infinity);
+  const list = [...w.foreshadows].sort((a, b) => first(a) - first(b));
+  const cell = (ids) => ids.map((id) => nums.get(id)).sort((a, b) => a - b).join('、') || '—';
+  return { list, cell };
+}
 function foreshadowView(w) {
   const nums = numMap(w);
   const count = { open: 0, done: 0, hold: 0 };
   w.foreshadows.forEach((f) => count[fsStatus(f)]++);
   const tab = S.ui.fsTab;
-  const seg = (v, label) => `<button data-act="fsTab" data-v="${v}" aria-pressed="${tab === v}">${label} ${count[v]}</button>`;
-  const list = w.foreshadows.filter((f) => fsStatus(f) === tab).map((f) => {
-    const a = byId(w.scenes, f.plantSceneId), b = byId(w.scenes, f.payoffSceneId);
-    const sc = (s) => (s ? `<a href="${wh(w, 'scene/' + s.id)}">${esc(sceneLabel(w, s, nums))}</a>` : '<span class="sub">未設定</span>');
-    const warn = a && b && nums.get(b.id) < nums.get(a.id) ? '回収が「張る」より前のシーンになっています'
-      : b && !a ? '張るシーンが未設定です（シーンを消した場合などに起きます）' : '';
-    return `<article class="card stack ${R.a === f.id ? 'sel' : ''}" ${R.a === f.id ? 'data-focus' : ''}>
-      <div class="row between"><h3 style="font-size:1em;overflow-wrap:anywhere">${esc(f.title)}</h3><button class="icon-btn" data-act="fsMenu" data-id="${f.id}" aria-label="${esc(f.title)}の操作">${ic('more')}</button></div>
-      <dl class="kv"><dt class="warn-text">張る</dt><dd>${sc(a)}</dd><dt>回収</dt><dd>${sc(b)}</dd></dl>
-      ${warn ? `<p class="sub warn-text">${warn}</p>` : ''}
-      <div class="row">
-        <button class="btn small grow" data-act="fsPick" data-role="plant" data-id="${f.id}">張るシーンを選ぶ</button>
-        <button class="btn small line grow" data-act="fsPick" data-role="payoff" data-id="${f.id}">回収するシーンを選ぶ</button>
-      </div>
-    </article>`;
-  }).join('');
-  const emptyMsg = { open: '未回収の伏線はありません。', done: '回収済みの伏線はまだありません。', hold: '保留中の伏線はありません。' }[tab];
-  return { main: `<main class="narrow">
-    <div class="seg" role="group" aria-label="状態で絞り込む">${seg('open', '未回収')}${seg('done', '回収済み')}${seg('hold', '保留')}</div>
-    ${tab === 'open' && count.open ? `<p class="banner">回収先が決まっていない伏線が${count.open}件あります。</p>` : ''}
-    ${list || `<p class="empty">${emptyMsg}</p>`}
+  const seg = (v, label) => `<button data-act="fsTab" data-v="${v}" aria-pressed="${tab === v}">${label}${v === 'all' ? '' : ` ${count[v]}`}</button>`;
+  const scList = (f, role) => {
+    const ids = role === 'plant' ? f.plantSceneIds : f.payoffSceneIds;
+    if (!ids.length) return '<span class="sub">未設定</span>';
+    return [...ids].sort((a, b) => nums.get(a) - nums.get(b)).map((id) => {
+      const sc = byId(w.scenes, id);
+      return `<span class="fs-sc"><a href="${wh(w, 'scene/' + id)}">${esc(sceneLabel(w, sc, nums))}</a><button class="x" data-act="fsDrop" data-id="${f.id}" data-role="${role}" data-sid="${id}" aria-label="${esc(sceneLabel(w, sc, nums))}を外す">外す</button></span>`;
+    }).join('');
+  };
+  let body;
+  if (tab === 'all') {
+    const { list, cell } = fsTable(w, nums);
+    body = list.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>内容</th><th>種類</th><th>張る</th><th>回収</th><th>状態</th><th>メモ</th></tr></thead><tbody>
+      ${list.map((f) => `<tr><td><a href="${wh(w, 'foreshadow/' + f.id)}">${esc(f.title)}</a>${fsLate(f, nums) ? ' <span class="warn-text">※回収が先</span>' : ''}</td><td>${esc(f.kind)}</td><td>${cell(f.plantSceneIds)}</td><td>${cell(f.payoffSceneIds)}</td><td class="${fsStatus(f) === 'open' ? 'warn-text' : ''}">${STATUS[fsStatus(f)]}</td><td>${esc(f.note)}</td></tr>`).join('')}
+      </tbody></table></div>
+      <p class="sub">数字はシーンの番号（語る順）です。最初に張るシーンの順に並べています。内容を押すと、その伏線を編集できます。</p>
+      <button class="btn" data-act="fsCsv">この表を書き出す（CSV）</button>` : '<p class="empty">伏線はまだありません。</p>';
+  } else {
+    const list = w.foreshadows.filter((f) => fsStatus(f) === tab).map((f) => {
+      const warn = fsLate(f, nums) ? '回収が「張る」より前のシーンになっています'
+        : f.payoffSceneIds.length && !f.plantSceneIds.length ? '張るシーンが未設定です（シーンを消した場合などに起きます）' : '';
+      return `<article class="card stack ${R.a === f.id ? 'sel' : ''}" ${R.a === f.id ? 'data-focus' : ''}>
+        <div class="row between"><h3 style="font-size:1em;overflow-wrap:anywhere">${f.kind === KINDS[0] ? '' : `<span class="chip">${esc(f.kind)}</span> `}${esc(f.title)}</h3><button class="icon-btn" data-act="fsMenu" data-id="${f.id}" aria-label="${esc(f.title)}の操作">${ic('more')}</button></div>
+        <dl class="kv"><dt class="warn-text">張る</dt><dd>${scList(f, 'plant')}</dd><dt>回収</dt><dd>${scList(f, 'payoff')}</dd>${f.note ? `<dt>メモ</dt><dd style="white-space:pre-wrap">${esc(f.note)}</dd>` : ''}</dl>
+        ${warn ? `<p class="sub warn-text">${warn}</p>` : ''}
+        <div class="row">
+          <button class="btn small grow" data-act="fsPick" data-role="plant" data-id="${f.id}">張るシーンを選ぶ</button>
+          <button class="btn small line grow" data-act="fsPick" data-role="payoff" data-id="${f.id}">回収するシーンを選ぶ</button>
+        </div>
+      </article>`;
+    }).join('');
+    const emptyMsg = { open: '未回収の伏線はありません。', done: '回収済みの伏線はまだありません。', hold: '保留中の伏線はありません。' }[tab];
+    body = `${tab === 'open' && count.open ? `<p class="banner">回収先が決まっていない伏線が${count.open}件あります。</p>` : ''}
+      ${list || `<p class="empty">${emptyMsg}</p>`}`;
+  }
+  const guide = w.foreshadows.length ? '' : `<div class="note stack" style="gap:4px"><span><b>伏線</b>は、あとで効いてくる手がかりや謎のことです（例：止まった時計、届かなかった手紙）。</span>
+    <span><b>張る</b>＝その手がかりを読者に見せるシーン。<b>回収</b>＝意味や答えを明かすシーン。</span>
+    <span>回収するか決めていないものは<b>保留</b>にしておけます。張りっぱなしを防ぐための一覧です。</span></div>`;
+  return { main: `<main class="narrow ${tab === 'all' ? 'dense' : ''}">
+    <div class="seg" role="group" aria-label="状態で絞り込む">${seg('open', '未回収')}${seg('done', '回収済み')}${seg('hold', '保留')}${seg('all', '表')}</div>
+    ${guide}${body}
     <button class="btn dashed" data-act="fsAdd">伏線を追加</button>
   </main>` };
 }
@@ -754,7 +858,7 @@ function settingsView() {
       <h2 class="sec">表示</h2>
       <section class="card stack">
         ${PREVIEW ? '' : `<div class="row between"><label for="set-theme">テーマ</label><select id="set-theme" class="btn" data-chg="setting" data-k="theme">${o('auto', '端末に合わせる', st.theme)}${o('light', 'ライト', st.theme)}${o('dark', 'ダーク', st.theme)}</select></div>`}
-        <div class="row between"><label for="set-fs">文字の大きさ</label><select id="set-fs" class="btn" data-chg="setting" data-k="fontSize">${o('s', '小さめ', st.fontSize)}${o('m', '標準', st.fontSize)}${o('l', '大きめ', st.fontSize)}</select></div>
+        <div class="row between"><label for="set-fs">文字の大きさ</label><select id="set-fs" class="btn" data-chg="setting" data-k="fontSize">${o('s', '小さめ', st.fontSize)}${o('m', '標準', st.fontSize)}${o('l', '大きめ', st.fontSize)}${o('xl', '特大', st.fontSize)}</select></div>
       </section>
       <h2 class="sec">データ</h2>
       <button class="btn danger" data-act="wipe">この端末のデータをすべて消す</button>
@@ -772,7 +876,11 @@ function dlg(inner) {
     document.body.append(d);
     let val = null;
     // 書きかけがあるときは、外側のタップやEscでうっかり閉じない
-    const fld = $('input:not([readonly]),textarea:not([readonly])', d);
+    const fld = $('input:not([readonly]):not([data-nodraft]),textarea:not([readonly])', d);
+    const h = $('h2', d);
+    if (h) { h.id = 'dlg-h' + uid(); d.setAttribute('aria-labelledby', h.id); }
+    const q = $('.pick-q', d); // 長い一覧の絞り込み
+    if (q) q.addEventListener('input', () => { const t = q.value.trim().toLowerCase(); $$('.opt', d).forEach((b) => { b.hidden = !!t && !b.textContent.toLowerCase().includes(t); }); });
     const init = fld ? fld.value : '';
     const dirty = () => !!fld && fld.value !== init;
     let warned = false;
@@ -797,8 +905,7 @@ function dlg(inner) {
     if (f) f.addEventListener('submit', (e) => { e.preventDefault(); val = new FormData(f); d.close(); });
     d.addEventListener('close', () => { d.remove(); res(val); });
     d.showModal();
-    const first = $('input,textarea', d);
-    if (first) { first.focus(); if (first.select) first.select(); }
+    if (fld) { fld.focus(); if (fld.select) fld.select(); }
   });
 }
 // emptyOk: 空のまま決定したら '' を返す（既定では null＝取り消し扱い）
@@ -817,7 +924,8 @@ async function confirmDlg(message, okLabel = '削除する') {
 }
 async function pick(title, items, emptyText = '選べる項目がありません。') {
   const list = items.map((x) => `<button class="btn opt ${x.cls || ''}" data-val="${esc(x.id)}"><span>${esc(x.label)}</span>${x.sub ? `<span class="sub">${esc(x.sub)}</span>` : ''}</button>`).join('');
-  return dlg(`<div class="stack"><h2>${esc(title)}</h2>${list || `<p class="sub">${esc(emptyText)}</p>`}<div class="acts"><button class="btn" data-val="">閉じる</button></div></div>`).then((r) => r || null);
+  const filter = items.length > 12 ? '<input class="pick-q" data-nodraft type="search" aria-label="一覧を絞り込む" placeholder="絞り込む（番号や題名の一部）" autocomplete="off">' : '';
+  return dlg(`<div class="stack"><h2>${esc(title)}</h2>${filter}${list || `<p class="sub">${esc(emptyText)}</p>`}<div class="acts"><button class="btn" data-val="">閉じる</button></div></div>`).then((r) => r || null);
 }
 // undo を渡すと「元に戻す」ボタン付きで長めに出す。
 function toast(msg, undo) {
@@ -871,6 +979,7 @@ const pack = (works) => JSON.stringify({ app: APP, format: FORMAT, exportedAt: D
 function workText(w) {
   const nums = numMap(w);
   const name = (arr, id) => (byId(arr, id) || {}).name || '';
+  const label = (id) => sceneLabel(w, byId(w.scenes, id), nums);
   const L = [`# ${w.title}`, ''];
   for (const c of w.chapters) {
     L.push(`## ${c.title}`, '');
@@ -879,35 +988,58 @@ function workText(w) {
       const meta = [['視点', name(w.chars, s.povId)], ['場所', name(w.places, s.placeId)], ['日時', s.time], ['登場', s.charIds.map((id) => name(w.chars, id)).filter(Boolean).join('、')]].filter((x) => x[1]);
       if (meta.length) L.push(meta.map(([k, v]) => `${k}：${v}`).join(' / '));
       if (s.summary) L.push('', s.summary);
-      const pl = w.foreshadows.filter((f) => f.plantSceneId === s.id).map((f) => f.title);
-      const py = w.foreshadows.filter((f) => f.payoffSceneId === s.id).map((f) => f.title);
-      if (pl.length || py.length) L.push('');
-      if (pl.length) L.push(`伏線を張る：${pl.join('、')}`);
-      if (pl.length && py.length) L.push('');
-      if (py.length) L.push(`伏線を回収：${py.join('、')}`);
+      const pl = w.foreshadows.filter((f) => f.plantSceneIds.includes(s.id)).map((f) => f.title);
+      const py = w.foreshadows.filter((f) => f.payoffSceneIds.includes(s.id)).map((f) => f.title);
+      if (pl.length) L.push('', `伏線を張る：${pl.join('、')}`);
+      if (py.length) L.push('', `伏線を回収：${py.join('、')}`);
+      if (s.next.length) { L.push('', '行き先：'); for (const x of s.next) L.push(`- ${x.label ? `「${x.label}」` : ''}→ ${label(x.toSceneId)}${x.cond ? `（条件：${x.cond}）` : ''}`); }
       if (s.note) L.push('', `メモ：${s.note}`);
       L.push('');
     }
   }
   if (w.foreshadows.length) {
     L.push('## 伏線一覧', '');
-    for (const f of w.foreshadows) {
-      const a = byId(w.scenes, f.plantSceneId), b = byId(w.scenes, f.payoffSceneId);
-      L.push(`- ${f.title}（${{ open: '未回収', done: '回収済み', hold: '保留' }[fsStatus(f)]}）：${a ? sceneLabel(w, a, nums) : '未設定'} → ${b ? sceneLabel(w, b, nums) : '未設定'}`);
+    const at = (ids) => ids.map((id) => nums.get(id)).sort((a, b) => a - b).map((x) => `${x}`).join('、') || '未設定';
+    for (const f of fsTable(w, nums).list) {
+      L.push(`- ${f.kind === KINDS[0] ? '' : `［${f.kind}］`}${f.title}（${STATUS[fsStatus(f)]}）：張る ${at(f.plantSceneIds)} → 回収 ${at(f.payoffSceneIds)}${f.note ? ` ／ ${f.note}` : ''}`);
     }
-    L.push('');
+    L.push('', '（数字はシーンの番号です）', '');
   }
   for (const [k, v] of Object.entries(MAT)) {
     if (!w[k].length) continue;
     L.push(`## ${v.label}`, '');
     for (const m of w[k]) {
       L.push(`### ${m.name || '名前未設定'}`);
-      for (const [fk, label] of v.fields.slice(1)) if (m[fk]) L.push(`- ${label}：${m[fk]}`);
+      for (const [fk, lab] of v.fields.slice(1)) if (m[fk]) L.push(`- ${lab}：${m[fk]}`);
+      const sc = matScenes(w, k, m).map((x) => nums.get(x.id));
+      if (sc.length) L.push(`- 登場するシーン：${sc.join('、')}`);
       L.push('');
     }
   }
   if (w.memos.length) { L.push('## 未整理のメモ', ''); for (const m of w.memos) L.push(`- ${m.text}`); L.push(''); }
   return L.join('\n');
+}
+const csvCell = (v) => `"${String(v).replace(/"/g, '""')}"`;
+function fsCsv(w) {
+  const nums = numMap(w);
+  const { list, cell } = fsTable(w, nums);
+  const rows = [['内容', '種類', '張る（シーン番号）', '回収（シーン番号）', '状態', 'メモ'], ...list.map((f) => [f.title, f.kind, cell(f.plantSceneIds), cell(f.payoffSceneIds), STATUS[fsStatus(f)], f.note])];
+  return '﻿' + rows.map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+}
+// テキストの書き出し方を選ぶ（コピー・共有・ファイル）。
+async function exportText(w) {
+  const text = workText(w);
+  if (PREVIEW) return download(`${safeName(w.title)}.md`, text, 'text/markdown');
+  const r = await pick('テキストで書き出す', [
+    { id: 'copy', label: 'コピーする', sub: '執筆アプリやメモ帳にそのまま貼り付けられます' },
+    ...(navigator.share ? [{ id: 'share', label: '共有する', sub: 'ほかのアプリへ送ります' }] : []),
+    { id: 'file', label: 'ファイルに保存', sub: `${safeName(w.title)}.md` },
+  ]);
+  if (r === 'copy') {
+    try { await navigator.clipboard.writeText(text); toast('コピーしました'); } catch (e) { download(`${safeName(w.title)}.md`, text, 'text/markdown'); toast('コピーできなかったので、ファイルに保存しました'); }
+  }
+  if (r === 'share') { try { await navigator.share({ title: w.title, text }); } catch (e) { /* 取り消し */ } }
+  if (r === 'file') { download(`${safeName(w.title)}.md`, text, 'text/markdown'); toast('ファイルに保存しました'); }
 }
 
 // ファイルの中身を確かめて、作品の一覧にして返す。おかしければ理由つきで失敗させる。
@@ -1005,10 +1137,10 @@ function sampleWork() {
   ];
   w.scenes = s;
   w.foreshadows = [
-    { id: id(), title: '届かなかった手紙', plantSceneId: s[0].id, payoffSceneId: null, hold: false },
-    { id: id(), title: '左利きの筆跡', plantSceneId: s[1].id, payoffSceneId: s[3].id, hold: false },
-    { id: id(), title: '止まった時計', plantSceneId: s[1].id, payoffSceneId: null, hold: false },
-    { id: id(), title: '配達簿の空白', plantSceneId: s[2].id, payoffSceneId: null, hold: false },
+    { id: id(), title: '届かなかった手紙', plantSceneIds: [s[0].id], payoffSceneIds: [], hold: false },
+    { id: id(), title: '左利きの筆跡', plantSceneIds: [s[1].id], payoffSceneIds: [s[3].id], hold: false },
+    { id: id(), title: '止まった時計', plantSceneIds: [s[1].id], payoffSceneIds: [], hold: false },
+    { id: id(), title: '配達簿の空白', plantSceneIds: [s[2].id], payoffSceneIds: [], hold: false },
   ];
   const t = Date.now();
   w.memos = [
@@ -1019,6 +1151,8 @@ function sampleWork() {
 }
 
 // ---------- 操作 ----------
+// 伏線の状態が変わっても、その伏線が見えるタブに合わせて表示し続ける。
+function showFs(w, f) { if (S.ui.fsTab !== 'all') S.ui.fsTab = fsStatus(f); go(wh(w, 'foreshadow/' + f.id)); }
 const curScene = () => byId(R.w.scenes, R.a);
 const actions = {
   async newWork() {
@@ -1030,7 +1164,7 @@ const actions = {
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     go(wh(w, 'memo'));
   },
-  async sample() { const w = sampleWork(); S.works.push(w); await DB.putWork(w); render(); },
+  async sample() { const w = normalize(sampleWork()); S.works.push(w); await DB.putWork(w); render(); },
   importFile,
   async workMenu(el) {
     const w = byId(S.works, el.dataset.id);
@@ -1041,7 +1175,7 @@ const actions = {
       { id: 'del', label: '削除する', cls: 'danger' },
     ]);
     if (r === 'rename') { const t = await ask('作品のタイトル', w.title); if (t) { w.title = t; touch(w); render(); } }
-    if (r === 'text') download(`${safeName(w.title)}.md`, workText(w), 'text/markdown');
+    if (r === 'text') await exportText(w);
     if (r === 'json') download(`${safeName(w.title)}_${stamp()}.json`, pack([w]), 'application/json');
     if (r === 'del' && await confirmDlg(`「${w.title}」を削除しますか？元に戻せません。`)) {
       S.works = S.works.filter((x) => x.id !== w.id);
@@ -1050,7 +1184,17 @@ const actions = {
       render();
     }
   },
-  exportText() { download(`${safeName(R.w.title)}.md`, workText(R.w), 'text/markdown'); },
+  exportText() { return exportText(R.w); },
+  async workMore() {
+    const r = await pick(R.w.title, [
+      { id: 'text', label: 'テキストで書き出す', sub: 'コピー・共有・ファイル保存' },
+      { id: 'settings', label: '設定を開く', sub: '文字の大きさ・バックアップ・同期' },
+      { id: 'works', label: '作品一覧へ' },
+    ]);
+    if (r === 'text') await exportText(R.w);
+    if (r === 'settings') go('#/settings');
+    if (r === 'works') go('#/works');
+  },
   exportAll() {
     if (!S.works.length) return toast('保存する作品がありません');
     download(`plot_backup_${stamp()}.json`, pack(S.works), 'application/json');
@@ -1095,23 +1239,33 @@ const actions = {
     S.ui.memoSel = null;
     touch(w); render(); toast('メモを削除しました', undoer(before));
   },
-  memoTo(el) {
+  async memoTo(el) {
     const w = R.w, undo = undoer(snap(w), wh(w, 'memo'));
     const m = byId(w.memos, el.dataset.id);
-    const head = [...m.text.replace(/\s+/g, ' ')].slice(0, 14).join('');
-    w.memos = w.memos.filter((x) => x.id !== m.id);
-    S.ui.memoSel = null;
+    const drop = () => { w.memos = w.memos.filter((x) => x.id !== m.id); S.ui.memoSel = null; };
     if (el.dataset.to === 'scene') {
-      const s = addScene(w, null, { title: head, summary: m.text });
+      let ch = w.chapters[w.chapters.length - 1].id;
+      if (w.chapters.length > 1) {
+        ch = await pick('どの章に入れますか？', w.chapters.map((c) => ({ id: c.id, label: c.title, sub: `${w.scenes.filter((x) => x.chapterId === c.id).length}シーン` })));
+        if (!ch) return;
+      }
+      // 題は最初の一文が短いときだけ使う（途中で切れた題にしない）
+      const first = m.text.split(/[。\n]/)[0].trim();
+      drop();
+      const s = addScene(w, ch, { title: [...first].length <= 24 ? first : '', summary: m.text });
       touch(w); go(wh(w, 'scene/' + s.id)); toast('シーンにしました', undo);
     } else if (el.dataset.to === 'char') {
-      const c = { id: uid(), name: '', role: '', look: '', personality: '', goal: '', secret: '', note: m.text };
+      const name = await ask('キャラの名前', '', 'メモの内容は「メモ」欄に入ります');
+      if (!name) return;
+      drop();
+      const c = { id: uid(), name, role: '', look: '', personality: '', goal: '', secret: '', note: m.text };
       w.chars.push(c);
-      touch(w); go(wh(w, 'material/chars/' + c.id)); toast('キャラにしました。名前を入れてください', undo);
+      touch(w); go(wh(w, 'material/chars/' + c.id)); toast('キャラにしました', undo);
     } else {
-      w.foreshadows.push({ id: uid(), title: m.text, plantSceneId: null, payoffSceneId: null, hold: false });
-      S.ui.fsTab = 'open';
-      touch(w); go(wh(w, 'foreshadow')); toast('伏線にしました', undo);
+      drop();
+      const f = newFs(m.text);
+      w.foreshadows.push(f);
+      touch(w); go(wh(w, 'foreshadow/' + f.id)); toast('伏線にしました', undo);
     }
   },
 
@@ -1125,7 +1279,12 @@ const actions = {
     touch(w); render();
     toast(unknown.length ? `並べ直しました。読み取れなかった日時（${unknown.slice(0, 3).join('、')}${unknown.length > 3 ? ' など' : ''}）は後ろに置いています` : '日時の順に並べ直しました', undoer(before));
   },
-  filter(el) { S.ui.filter = el.dataset.v; render(); },
+  filter(el) {
+    const v = el.dataset.v, f = S.ui.filter;
+    S.ui.filter = v === 'all' ? [] : f.includes(v) ? f.filter((x) => x !== v) : [...f, v];
+    render();
+  },
+  dense() { S.ui.dense = !S.ui.dense; saveUi(); render(); },
   chToggle(el) { const c = byId(R.w.chapters, el.dataset.id); c.collapsed = !c.collapsed; touch(R.w); render(); },
   async chAdd() {
     const t = await ask('章のタイトル', `第${R.w.chapters.length + 1}章`);
@@ -1141,11 +1300,15 @@ const actions = {
       { id: 'rename', label: '名前を変える' },
       ...(i > 0 ? [{ id: 'up', label: '前へ移動' }] : []),
       ...(i < w.chapters.length - 1 ? [{ id: 'down', label: '後ろへ移動' }] : []),
+      ...(i > 1 ? [{ id: 'top', label: '先頭へ移動' }] : []),
+      ...(i < w.chapters.length - 2 ? [{ id: 'end', label: '末尾へ移動' }] : []),
       ...(w.chapters.length > 1 ? [{ id: 'del', label: '章を削除する', sub: '中のシーンは隣の章へ移ります', cls: 'danger' }] : []),
     ]);
     if (r === 'rename') { const t = await ask('章のタイトル', c.title); if (t) c.title = t; }
     if (r === 'up') w.chapters.splice(i - 1, 0, w.chapters.splice(i, 1)[0]);
     if (r === 'down') w.chapters.splice(i + 1, 0, w.chapters.splice(i, 1)[0]);
+    if (r === 'top') w.chapters.unshift(w.chapters.splice(i, 1)[0]);
+    if (r === 'end') w.chapters.push(w.chapters.splice(i, 1)[0]);
     if (r === 'del') {
       const to = w.chapters[i > 0 ? i - 1 : 1];
       w.scenes.forEach((s) => { if (s.chapterId === c.id) s.chapterId = to.id; });
@@ -1154,7 +1317,65 @@ const actions = {
     if (r) { touch(w); render(); }
     if (r === 'del') toast(`「${c.title}」を削除しました（シーンは「${w.chapters[i > 0 ? i - 1 : 0].title}」へ移しました）`, undoer(before));
   },
-  sceneAdd(el) { const s = addScene(R.w, el.dataset.id); touch(R.w); go(wh(R.w, 'scene/' + s.id)); },
+  sceneAdd(el) {
+    const s = addScene(R.w, el.dataset.id);
+    S.ui.fresh = { w: R.w.id, s: s.id }; // 何も書かずに戻ったら残さない
+    touch(R.w); go(wh(R.w, 'scene/' + s.id));
+  },
+  async sceneMove() {
+    const w = R.w, s = curScene(), before = snap(w);
+    const order = storyScenes(w), i = order.indexOf(s);
+    const inCh = w.scenes.filter((x) => x.chapterId === s.chapterId);
+    const r = await pick(`「${sceneTitle(s)}」を移動・複製`, [
+      ...(i > 0 ? [{ id: 'up', label: '1つ前へ' }] : []),
+      ...(i < order.length - 1 ? [{ id: 'down', label: '1つ後ろへ' }] : []),
+      ...(inCh[0] !== s ? [{ id: 'top', label: 'この章の先頭へ' }] : []),
+      ...(inCh[inCh.length - 1] !== s ? [{ id: 'end', label: 'この章の末尾へ' }] : []),
+      ...w.chapters.filter((c) => c.id !== s.chapterId).map((c) => ({ id: 'ch:' + c.id, label: `「${c.title}」の末尾へ移す` })),
+      { id: 'copy', label: '複製する', sub: '同じ内容のシーンをすぐ後ろに作ります（伏線の結び付きは写しません）' },
+    ]);
+    if (!r) return;
+    if (r === 'up') moveStory(w, s, -1);
+    if (r === 'down') moveStory(w, s, 1);
+    if (r === 'top') placeInChapter(w, s, s.chapterId, true);
+    if (r === 'end') placeInChapter(w, s, s.chapterId, false);
+    if (r.startsWith('ch:')) placeInChapter(w, s, r.slice(3), false);
+    if (r === 'copy') {
+      const c = { ...JSON.parse(JSON.stringify(s)), id: uid(), title: `${sceneTitle(s)}（複製）`, timeIndex: s.timeIndex + 0.5 };
+      c.next.forEach((x) => { x.id = uid(); });
+      w.scenes.splice(w.scenes.indexOf(s) + 1, 0, c);
+      setTimeOrder([...w.scenes].sort((a, b) => a.timeIndex - b.timeIndex));
+      touch(w); go(wh(w, 'scene/' + c.id));
+      return toast('複製しました。いま開いているのは複製したほうです', undoer(before, wh(w, 'scene/' + s.id)));
+    }
+    touch(w); render();
+    toast(`移動しました（語る順 ${numMap(w).get(s.id)}）`, undoer(before));
+  },
+  async nextAdd() {
+    const w = R.w, s = curScene(), nums = numMap(w);
+    const to = await pick('次に進むシーン', storyScenes(w).filter((x) => x.id !== s.id).map((x) => ({ id: x.id, label: sceneLabel(w, x, nums), sub: (byId(w.chapters, x.chapterId) || {}).title })), 'ほかのシーンがまだありません。');
+    if (!to) return;
+    const label = await ask('選択肢の文（空でもかまいません）', '', '例：リゼを信じる', false, true);
+    if (label === null) return;
+    const cond = await ask('進むための条件（空でもかまいません）', '', '例：鍵を持っている', false, true);
+    if (cond === null) return;
+    s.next.push({ id: uid(), label, cond, toSceneId: to });
+    touch(w); render();
+  },
+  async nextEdit(el) {
+    const w = R.w, x = byId(curScene().next, el.dataset.id);
+    const label = await ask('選択肢の文（空でもかまいません）', x.label, '', false, true);
+    if (label === null) return;
+    const cond = await ask('進むための条件（空でもかまいません）', x.cond, '', false, true);
+    if (cond === null) return;
+    x.label = label; x.cond = cond;
+    touch(w); render();
+  },
+  nextDel(el) {
+    const w = R.w, s = curScene(), before = snap(w);
+    s.next = s.next.filter((x) => x.id !== el.dataset.id);
+    touch(w); render(); toast('行き先を外しました', undoer(before));
+  },
 
   // シーン詳細
   toggleChar(el) {
@@ -1173,31 +1394,32 @@ const actions = {
   async fsPlantHere() {
     const t = await ask('ここで張る伏線', '', '例：止まった時計');
     if (!t) return;
-    R.w.foreshadows.push({ id: uid(), title: t, plantSceneId: R.a, payoffSceneId: null, hold: false });
+    R.w.foreshadows.push(newFs(t, R.a));
     touch(R.w); render();
   },
   async fsPayHere() {
     const w = R.w, nums = numMap(w);
-    const items = w.foreshadows.filter((f) => fsStatus(f) !== 'done' && f.plantSceneId !== R.a).map((f) => {
-      const a = byId(w.scenes, f.plantSceneId);
-      return { id: f.id, label: f.title, sub: a ? `張った場面：${sceneLabel(w, a, nums)}` : '張った場面が未設定' };
-    });
+    const items = w.foreshadows.filter((f) => !f.payoffSceneIds.includes(R.a) && !f.plantSceneIds.includes(R.a)).map((f) => ({
+      id: f.id, label: f.title,
+      sub: `${f.plantSceneIds.length ? `張った場面：${f.plantSceneIds.map((id) => nums.get(id)).join('、')}` : '張った場面が未設定'}${f.payoffSceneIds.length ? ' ・ ほかでも回収済み' : ''}`,
+    }));
     const r = await pick('ここで回収する伏線', items, '回収できる伏線がありません。先に別のシーンで伏線を張ってください。');
     if (!r) return;
     const f = byId(w.foreshadows, r);
-    f.payoffSceneId = R.a; f.hold = false;
+    f.payoffSceneIds.push(R.a); f.hold = false;
     touch(w); render();
-    if (f.plantSceneId && nums.get(R.a) < nums.get(f.plantSceneId)) toast('注意：回収が「張る」より前のシーンになっています');
+    if (fsLate(f, nums)) toast('注意：回収が「張る」より前のシーンになっています');
   },
   fsUnlink(el) {
     const w = R.w, before = snap(w);
     const f = byId(w.foreshadows, el.dataset.id);
-    if (el.dataset.role === 'plant') f.plantSceneId = null; else f.payoffSceneId = null;
+    const k = el.dataset.role === 'plant' ? 'plantSceneIds' : 'payoffSceneIds';
+    f[k] = f[k].filter((id) => id !== R.a);
     touch(w); render(); toast('このシーンから外しました', undoer(before));
   },
   async sceneDel() {
     const w = R.w, s = curScene(), before = snap(w), back = getHash();
-    const linked = w.foreshadows.filter((f) => f.plantSceneId === s.id || f.payoffSceneId === s.id).length;
+    const linked = w.foreshadows.filter((f) => f.plantSceneIds.includes(s.id) || f.payoffSceneIds.includes(s.id)).length;
     if (!await confirmDlg(`「${sceneTitle(s)}」を削除しますか？${linked ? `このシーンに結び付けた伏線${linked}件は、結び付きが外れます。` : ''}`)) return;
     removeScene(w, s.id);
     touch(w); go(wh(w, 'structure')); toast('シーンを削除しました', undoer(before, back));
@@ -1208,42 +1430,56 @@ const actions = {
   async fsAdd() {
     const t = await ask('伏線の内容', '', '例：届かなかった手紙');
     if (!t) return;
-    R.w.foreshadows.push({ id: uid(), title: t, plantSceneId: null, payoffSceneId: null, hold: false });
-    S.ui.fsTab = 'open';
-    touch(R.w); render();
+    const f = newFs(t);
+    R.w.foreshadows.push(f);
+    touch(R.w); go(wh(R.w, 'foreshadow/' + f.id));
   },
   async fsPick(el) {
     const w = R.w, f = byId(w.foreshadows, el.dataset.id), nums = numMap(w);
-    const key = el.dataset.role === 'plant' ? 'plantSceneId' : 'payoffSceneId';
-    const items = storyScenes(w).map((s) => ({ id: s.id, label: sceneLabel(w, s, nums), sub: s.id === f[key] ? '選択中' : (byId(w.chapters, s.chapterId) || {}).title }));
-    if (f[key]) items.unshift({ id: '__none', label: '未設定に戻す' });
-    const r = await pick(el.dataset.role === 'plant' ? '伏線を張るシーン' : '伏線を回収するシーン', items, 'シーンがまだありません。構成でシーンを追加してください。');
+    const plant = el.dataset.role === 'plant';
+    const key = plant ? 'plantSceneIds' : 'payoffSceneIds';
+    const items = storyScenes(w).filter((s) => !f[key].includes(s.id)).map((s) => ({ id: s.id, label: sceneLabel(w, s, nums), sub: (byId(w.chapters, s.chapterId) || {}).title }));
+    const r = await pick(plant ? '伏線を張るシーン（複数選べます）' : '伏線を回収するシーン（複数選べます）', items, w.scenes.length ? 'すべてのシーンを選択済みです。' : 'シーンがまだありません。構成でシーンを追加してください。');
     if (!r) return;
-    const before = snap(w);
-    f[key] = r === '__none' ? null : r;
-    if (key === 'payoffSceneId' && f[key]) f.hold = false;
-    touch(w); render();
-    const late = f.plantSceneId && f.payoffSceneId && nums.get(f.payoffSceneId) < nums.get(f.plantSceneId);
-    if (late) toast('注意：回収が「張る」より前のシーンになっています', undoer(before));
-    else if (r === '__none') toast('未設定に戻しました', undoer(before));
-    else if (key === 'payoffSceneId') toast('回収済みに移しました', undoer(before));
+    const before = snap(w), was = fsStatus(f);
+    f[key].push(r);
+    if (!plant) f.hold = false;
+    touch(w);
+    showFs(w, f); // 状態が変わっても同じ伏線を見せ続ける
+    if (fsLate(f, nums)) toast('注意：回収が「張る」より前のシーンになっています', undoer(before));
+    else if (was !== 'done' && !plant) toast('回収済みに移しました', undoer(before));
+  },
+  fsDrop(el) {
+    const w = R.w, f = byId(w.foreshadows, el.dataset.id), before = snap(w), was = fsStatus(f);
+    const key = el.dataset.role === 'plant' ? 'plantSceneIds' : 'payoffSceneIds';
+    f[key] = f[key].filter((id) => id !== el.dataset.sid);
+    touch(w);
+    showFs(w, f);
+    toast('シーンを外しました', undoer(before));
   },
   async fsMenu(el) {
     const w = R.w, f = byId(w.foreshadows, el.dataset.id), before = snap(w);
     const st = fsStatus(f);
     const r = await pick(f.title, [
       { id: 'rename', label: '内容を書き直す' },
+      { id: 'kind', label: '種類を変える', sub: `いま：${f.kind}` },
+      { id: 'note', label: f.note ? 'メモを書き直す' : 'メモを書く', sub: '誰が知っているか、重要度など' },
       ...(st === 'open' ? [{ id: 'hold', label: '保留にする', sub: '回収するか決めていない伏線' }] : []),
       ...(st === 'hold' ? [{ id: 'unhold', label: '未回収に戻す' }] : []),
       { id: 'del', label: '削除する', cls: 'danger' },
     ]);
+    if (!r) return;
     if (r === 'rename') { const t = await ask('伏線の内容', f.title); if (t) f.title = t; }
+    if (r === 'kind') { const k = await pick('種類', KINDS.map((x) => ({ id: x, label: x, sub: x === f.kind ? '選択中' : '' }))); if (k) f.kind = k; }
+    if (r === 'note') { const t = await ask('メモ', f.note, '誰が知っているか、重要度など', true, true); if (t !== null) f.note = t; }
     if (r === 'hold') f.hold = true;
     if (r === 'unhold') f.hold = false;
     if (r === 'del') w.foreshadows = w.foreshadows.filter((x) => x.id !== f.id);
-    if (r) { touch(w); render(); }
+    touch(w);
+    if (r === 'del') render(); else showFs(w, f);
     if (r === 'del') toast('伏線を削除しました', undoer(before));
   },
+  fsCsv() { download(`${safeName(R.w.title)}_伏線.csv`, fsCsv(R.w), 'text/csv'); toast('表を書き出しました'); },
 
   // 資料
   matTab(el) { S.ui.matTab = el.dataset.v; render(); },
@@ -1394,7 +1630,23 @@ function endDrag(apply) {
 }
 document.addEventListener('pointerup', () => endDrag(true));
 document.addEventListener('pointercancel', () => endDrag(false));
-document.addEventListener('keydown', (e) => { if (drag && e.key === 'Escape') { e.preventDefault(); endDrag(false); } });
+document.addEventListener('keydown', (e) => {
+  if (drag && e.key === 'Escape') { e.preventDefault(); return endDrag(false); }
+  // つまみにフォーカスして上下の矢印キーを押すと、1つずつ動かせる
+  const h = !drag && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && e.target.closest && e.target.closest('[data-handle]');
+  if (!h || !R.w) return;
+  e.preventDefault();
+  const w = R.w, id = h.closest('[data-scene-card]').dataset.sceneCard, s = byId(w.scenes, id), dir = e.key === 'ArrowUp' ? -1 : 1;
+  if (S.ui.order === 'time' && S.ui.view === 'cards') {
+    const order = timeScenes(w), i = order.indexOf(s), t = order[i + dir];
+    if (!t || timeGroup(t) !== timeGroup(s)) return toast('同じ日時のまとまりの中だけ動かせます');
+    order.splice(i, 1); order.splice(i + dir, 0, s); setTimeOrder(order);
+  } else if (!moveStory(w, s, dir)) return;
+  touch(w); render();
+  const again = $(`[data-scene-card="${id}"] [data-handle]`);
+  if (again) again.focus();
+});
+document.addEventListener('toggle', (e) => { const k = e.target.dataset && e.target.dataset.toggle; if (k) S.ui[k] = e.target.open; }, true);
 
 // ---------- イベントの受け口 ----------
 document.addEventListener('click', (e) => {
@@ -1441,7 +1693,7 @@ if (BC) {
   };
   document.addEventListener('focusout', () => setTimeout(() => { if (stale && !drag && !$('dialog[open]') && !typing()) render(); }, 0));
 }
-function saveUi() { S.settings.ui = { view: S.ui.view, order: S.ui.order, zoom: S.ui.zoom }; saveSettings(); }
+function saveUi() { S.settings.ui = { view: S.ui.view, order: S.ui.order, zoom: S.ui.zoom, dense: S.ui.dense }; saveSettings(); }
 
 // ---------- 起動 ----------
 (async function start() {
@@ -1459,6 +1711,7 @@ function saveUi() { S.settings.ui = { view: S.ui.view, order: S.ui.order, zoom: 
     if (ui.view === 'timeline') S.ui.view = 'timeline';
     if (ui.order === 'time') S.ui.order = 'time';
     S.ui.zoom = !!ui.zoom;
+    S.ui.dense = !!ui.dense;
     S.settings.sync = Object.assign(defaultSettings().sync, S.settings.sync);
   } catch (e) {
     console.error(e);
