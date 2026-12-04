@@ -270,7 +270,7 @@ main.wide > .tl-ctl:first-child { padding-top: 14px; }
 .br-svg { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
 .br-svg path { fill: none; stroke: var(--edge); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .br-svg path.jump { stroke: var(--accent); stroke-width: 2; }
-.br-svg path.jump.back { stroke: var(--warn-line); stroke-dasharray: 5 4; }
+.br-svg path.jump.back { stroke: var(--warn-line); }
 .br-svg circle { fill: var(--surface); stroke: var(--edge); stroke-width: 1.6; }
 .br-row { display: flex; flex-direction: column; gap: 4px; text-decoration: none; color: var(--ink); padding: 10px 12px; min-width: 0; }
 .br-row .t { font-weight: 700; overflow-wrap: anywhere; }
@@ -294,5 +294,13 @@ ul.plain { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column
 details.ctl > summary { display: flex; align-items: center; gap: 10px; min-height: 44px; font-weight: 700; font-size: 0.93em; cursor: pointer; }
 details.ctl > summary .sub { font-weight: 400; }
 details.ctl > .stack { margin-top: 6px; }
-.tbl th:first-child, .tbl td:first-child { position: sticky; left: 0; background: var(--surface); z-index: 1; box-shadow: 1px 0 0 var(--line); }
 @media (max-width: 480px) { .tbl td:nth-child(1) { min-width: 7.5em; max-width: 46vw; } }
+
+/* ---------- 追加：4回目のレビュー対応 ---------- */
+.scene-link { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+.scene:not(.nodrag) > .scene-link { cursor: grab; }
+body:has(main input:focus, main textarea:focus, main select:focus) .fab { display: none; }
+@media (max-width: 360px) { .fab span { display: none; } .fab { width: 56px; padding: 0; } }
+.pe-row { flex: 1 0 100%; display: flex; align-items: stretch; border-top: 1px solid var(--line); min-width: 0; }
+.pe-row .seg.mini { flex: 1 1 auto; border-top: 0; min-width: 0; }
+.pe-row .mini-n { flex: 0 0 6.4em; width: 6.4em; min-width: 0; border: 0; border-left: 1px solid var(--line); background: var(--surface); padding: 0 8px; font-size: 0.87em; }
