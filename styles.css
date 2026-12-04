@@ -264,3 +264,21 @@ main.wide > .tl-ctl:first-child { padding-top: 14px; }
 .tl-head { overflow: visible; }
 .tl-head span { display: block; position: sticky; left: calc(7.5em + 26px); width: fit-content; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .linklike { border: 0; background: transparent; padding: 0; color: var(--accent-ink); text-decoration: underline; text-align: left; font: inherit; overflow-wrap: anywhere; min-height: 28px; }
+
+/* ---------- 追加：分岐図・進み具合・表の並べ替え ---------- */
+.br { position: relative; display: flex; flex-direction: column; gap: 8px; padding-left: 26px; }
+.br-svg { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+.br-svg path { fill: none; stroke: var(--edge); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.br-svg path.jump { stroke: var(--accent); stroke-width: 2; }
+.br-svg path.jump.back { stroke: var(--warn-line); stroke-dasharray: 5 4; }
+.br-svg circle { fill: var(--surface); stroke: var(--edge); stroke-width: 1.6; }
+.br-row { display: flex; flex-direction: column; gap: 4px; text-decoration: none; color: var(--ink); padding: 10px 12px; min-width: 0; }
+.br-row .t { font-weight: 700; overflow-wrap: anywhere; }
+.br-row .s { font-size: 0.87em; color: var(--sub); overflow-wrap: anywhere; }
+ul.plain { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: 8px; }
+.banner .sub { color: inherit; font-weight: 400; }
+.pbar { height: 8px; border-radius: 4px; background: var(--fill); overflow: hidden; }
+.pbar i { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
+.ch-prog { margin: -2px 0 0 30px; }
+.tbl th button.th { border: 0; background: transparent; padding: 0; min-height: 32px; font: inherit; font-weight: 700; color: inherit; white-space: nowrap; }
+.tbl th[aria-sort="ascending"], .tbl th[aria-sort="descending"] { color: var(--accent-ink); }

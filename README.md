@@ -48,6 +48,8 @@ python3 -m http.server 8000
 
 - 伏線は `plantSceneIds` / `payoffSceneIds`（どちらも複数）と `kind`（伏線・手がかり・ミスリード・フラグ）、`note` を持つ
 - シーンは `next`（行き先：`{ id, label, cond, toSceneId }` の並び）を持つ。分岐のあるゲーム向け
+- シーンは `end`（結末の印）、`state`（進み具合：`''`・`writing`・`done`）、`target`（予定の文字数）、`count`（書いた文字数）を持つ
+- 行き先を書いていないシーンは、語る順で次のシーンへ進むものとして分岐図に描く
 - 古い形式（`plantSceneId` / `payoffSceneId` が1つずつ）のファイルは、読み込み時に自動で新しい形に移す
 
 ## データを守るための決まりごと
