@@ -178,6 +178,7 @@
     };
     const replaceLocal = async (w, rw) => {
       S.works[S.works.indexOf(w)] = rw;
+      foreignRev.set(rw.id, rw.updatedAt); // 取り込みの前に控えた「元に戻す」を出さないため
       await DB.putWork(rw);
       changedLocal = true;
     };

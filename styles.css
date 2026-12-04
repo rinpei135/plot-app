@@ -282,3 +282,17 @@ ul.plain { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column
 .ch-prog { margin: -2px 0 0 30px; }
 .tbl th button.th { border: 0; background: transparent; padding: 0; min-height: 32px; font: inherit; font-weight: 700; color: inherit; white-space: nowrap; }
 .tbl th[aria-sort="ascending"], .tbl th[aria-sort="descending"] { color: var(--accent-ink); }
+
+/* ---------- 追加：3回目のレビュー対応 ---------- */
+.br-svg path.seq.imp { stroke-dasharray: 3 4; }
+.br-svg path.seq.exp { stroke: var(--accent); stroke-width: 2; }
+.scene.pe { flex-wrap: wrap; }
+.scene.pe .scene-link { flex: 1 1 0; }
+.seg.mini { flex: 1 0 100%; border-radius: 0; border-top: 1px solid var(--line); }
+.seg.mini button { min-height: 40px; font-size: 0.87em; }
+.prog .pill { align-self: flex-start; min-height: 40px; }
+details.ctl > summary { display: flex; align-items: center; gap: 10px; min-height: 44px; font-weight: 700; font-size: 0.93em; cursor: pointer; }
+details.ctl > summary .sub { font-weight: 400; }
+details.ctl > .stack { margin-top: 6px; }
+.tbl th:first-child, .tbl td:first-child { position: sticky; left: 0; background: var(--surface); z-index: 1; box-shadow: 1px 0 0 var(--line); }
+@media (max-width: 480px) { .tbl td:nth-child(1) { min-width: 7.5em; max-width: 46vw; } }

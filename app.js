@@ -161,8 +161,8 @@ function normalize(w) {
     s.timeIndex = num(s.timeIndex, i);
     s.end = !!s.end;
     s.state = Object.hasOwn(STATES, s.state) ? s.state : '';
-    s.target = Math.max(0, Math.floor(num(s.target, 0)));
-    s.count = Math.max(0, Math.floor(num(s.count, 0)));
+    s.target = Math.min(1e7, Math.max(0, Math.floor(num(s.target, 0))));
+    s.count = Math.min(1e7, Math.max(0, Math.floor(num(s.count, 0))));
     s.charIds = (Array.isArray(s.charIds) ? s.charIds : []).map((id) => ref('chars', id)).filter((id) => charIds.has(id));
     if (!charIds.has(s.povId)) s.povId = null;
     if (!placeIds.has(s.placeId)) s.placeId = null;
@@ -225,13 +225,13 @@ function kanjiNum(t) {
   return total + cur;
 }
 const numText = (t) => t.normalize('NFKC').replace(/[〇一二三四五六七八九十百千]+/g, (m) => String(kanjiNum(m)));
-const DATE_HEAD = /^(第?\d+日目|第\d+日|\d+日[前後]|\d+週間[前後]|\d+[かヶケカ箇]月[前後]|\d+年[前後]|\d{1,4}年\d{1,2}月\d{1,2}日|\d{1,2}月\d{1,2}日|\d{4}[/.-]\d{1,2}[/.-]\d{1,2})/;
+const DATE_HEAD = /^(第?\d+日目|第\d+日|半年[前後]|\d+日[前後]|\d+週間[前後]|\d+[かヶケカ箇]月[前後]|\d+年[前後]|\d{1,4}年\d{1,2}月\d{1,2}日|\d{1,4}年\d{1,2}月|\d{1,2}月\d{1,2}日|\d{4}[/.-]\d{1,2}[/.-]\d{1,2})/;
 function timeParts(s) {
   const raw = (s.time || '').trim();
   if (!raw) return [NO_TIME, ''];
   const t = numText(raw);
   const m = t.match(DATE_HEAD);
-  if (m) return [m[1], t.slice(m[1].length)];
+  if (m) return [m[1].replace(/^第?(\d+)日目?$/, '$1日目'), t.slice(m[1].length)]; // 「第3日」「第3日目」も「3日目」にそろえる
   const first = raw.split(/\s+/)[0];
   return [first, raw.slice(first.length)];
 }
@@ -255,6 +255,8 @@ function timeKey(group) {
   if ((m = t.match(/^(\d+)[かヶケカ箇]月前/))) return -m[1] * 31;
   if ((m = t.match(/^(\d+)週間前/))) return -m[1] * 7;
   if ((m = t.match(/^(\d+)日前/))) return -m[1];
+  if (/^半年前/.test(t)) return -183;
+  if (/^半年後/.test(t)) return 1e4 + 183;
   if (/^(前日|昨日)/.test(t)) return -1;
   if ((m = t.match(/^(\d+)日後/))) return 1e4 + +m[1];
   if ((m = t.match(/^(\d+)週間後/))) return 1e4 + m[1] * 7;
@@ -263,6 +265,7 @@ function timeKey(group) {
   if ((m = t.match(/^第?(\d+)日目/)) || (m = t.match(/^第(\d+)日/))) return +m[1];
   if (/^初日/.test(t)) return 1;
   if ((m = t.match(/^(\d{1,2})月(\d{1,2})日/))) return 2e5 + m[1] * 31 + +m[2];
+  if ((m = t.match(/^(\d{1,4})年(\d{1,2})月/))) return 1e6 + m[1] * 372 + m[2] * 31;
   if ((m = t.match(/^(\d{1,4})年/))) return 1e6 + m[1] * 372;
   return null;
 }
@@ -272,7 +275,13 @@ const DAY_WORDS = [['未明', 2], ['明け方', 4], ['夜明け', 5], ['早朝',
 function dayKey(rest) {
   const t = numText(rest);
   const m = t.match(/(午前|午後)?\s*(\d{1,2})(?:時|:)(\d{1,2})?/);
-  if (m) { let h = +m[2]; if (m[1] === '午後' && h < 12) h += 12; return h * 60 + (+m[3] || 0); }
+  if (m) {
+    let h = +m[2];
+    const before = t.slice(0, m.index);
+    if ((m[1] === '午後' || /(夕方|夕|夜|晩|宵)$/.test(before.trim()) && !/(深夜|真夜中|夜中)$/.test(before.trim())) && h < 12) h += 12; // 夜10時 → 22時
+    else if (/(深夜|真夜中|夜中)$/.test(before.trim()) && h <= 5) h += 24; // 深夜1時は、その日の終わりに置く
+    return h * 60 + (+m[3] || 0);
+  }
   for (const [k, v] of DAY_WORDS) if (t.includes(k)) return v * 60;
   return null;
 }
@@ -298,10 +307,14 @@ function placeByTime(w, s, oldGroup, oldSub) {
   } else if (g === NO_TIME) at = others.length;
   else {
     const k = timeKey(g);
-    if (k !== null && asc([...new Set(gs)].map(timeKey).filter((x) => x !== null))) {
-      at = gs.findIndex((x) => { const kk = timeKey(x); return kk !== null && kk > k; });
-      if (at < 0) {
-        gs.forEach((x, i) => { if (timeKey(x) !== null) at = i + 1; });
+    if (k !== null) {
+      // 日付が読めるまとまりのうち、自分より前（同じ）のものの最後の直後に入れる。
+      // 手で並べ替えてあって順がそろっていなくても、近い日のそばに入る。
+      let last = -1, best = -Infinity;
+      gs.forEach((x, i) => { const kk = timeKey(x); if (kk !== null && kk <= k && kk >= best) { best = kk; last = i; } });
+      if (last >= 0) at = last + 1;
+      else {
+        at = gs.findIndex((x) => timeKey(x) !== null);
         if (at < 0) at = gs.indexOf(NO_TIME);
         if (at < 0) at = others.length;
       }
@@ -323,6 +336,7 @@ function sortByTime(w) {
   return unknown.map((x) => x.g);
 }
 // ---------- 進み具合・分量（長編向け） ----------
+const MAX_CHARS = 10000000;
 const STATES = { '': '未着手', writing: '執筆中', done: '書き終えた' };
 const fmtN = (v) => v.toLocaleString('ja-JP');
 const sheets = (v) => Math.ceil(v / 400); // 400字詰め原稿用紙
@@ -348,8 +362,14 @@ function flow(w) {
   const back = new Map(order.map((s) => [s.id, []]));
   out.forEach((to, id) => to.forEach((t) => back.get(t).push(id)));
   const ends = order.filter((s) => !out.get(s.id).length);
+  // 行き先を書いていないので次へそのまま進むシーン
+  const implicit = order.filter((s, i) => !s.end && !s.next.length && order[i + 1]);
+  // そのうち、進んだ先が「もっと前のシーンの選択肢の行き先」になっているもの。ルートの終わりの書き忘れかもしれない
+  // （前へ戻ってくるだけの行き先は、ふつうの繰り返しなので数えない）
+  const pos = new Map(order.map((s, i) => [s.id, i]));
+  const check = implicit.filter((s) => { const to = out.get(s.id)[0]; return order.some((x) => pos.get(x.id) < pos.get(s.id) && !x.end && x.next.some((y) => y.toSceneId === to)); });
   return {
-    order, out, ends,
+    order, out, ends, implicit, check,
     lost: order.filter((s, i) => i > 0 && !walk([order[0].id], out).has(s.id)), // 最初のシーンからたどり着けない
     stuck: (() => { const ok = walk(ends.map((s) => s.id), back); return order.filter((s) => !ok.has(s.id)); })(), // どの結末にも行けない
   };
@@ -359,7 +379,7 @@ function branchHtml(w, nums) {
   const link = (x) => `<a href="${wh(w, 'scene/' + x.id)}">${esc(sceneLabel(w, x, nums))}</a>`;
   const used = w.scenes.some((x) => x.next.length || x.end);
   const ids = (list) => new Set(list.map((x) => x.id));
-  const lost = ids(g.lost), stuck = ids(g.stuck), ends = ids(g.ends);
+  const lost = ids(g.lost), stuck = ids(g.stuck), ends = ids(g.ends), imp = ids(g.implicit), chk = ids(g.check);
   const forks = g.order.filter((x) => g.out.get(x.id).length > 1).length;
   const probs = [];
   if (g.lost.length) probs.push(`<li><b>たどり着けないシーン ${g.lost.length}件</b>：${g.lost.map(link).join('、')}<br><span class="sub">最初のシーンから進んでも、ここへ来る道がありません。どこかのシーンの行き先に加えてください。</span></li>`);
@@ -368,17 +388,21 @@ function branchHtml(w, nums) {
   let prevCh = null;
   const rows = g.order.map((x, i) => {
     const to = g.out.get(x.id);
-    to.forEach((t) => edges.push([x.id, t]));
+    to.forEach((t) => edges.push([x.id, t, imp.has(x.id) ? 1 : 0]));
     const ch = x.chapterId !== prevCh ? `<h3 class="group-h">${esc((byId(w.chapters, x.chapterId) || {}).title || '')}</h3>` : '';
     prevCh = x.chapterId;
-    const marks = `${i === 0 ? '<span class="chip pay">始まり</span>' : ''}${ends.has(x.id) ? '<span class="chip dark">結末</span>' : ''}${lost.has(x.id) ? '<span class="chip plant">たどり着けない</span>' : ''}${stuck.has(x.id) ? '<span class="chip plant">結末に行けない</span>' : ''}`;
-    const outs = x.end ? '' : x.next.map((y) => `<span class="s">→ ${nums.get(y.toSceneId)}${y.label ? ` 「${esc(y.label)}」` : ''}${y.cond ? `（条件：${esc(y.cond)}）` : ''}</span>`).join('');
+    const marks = `${i === 0 ? '<span class="chip pay">始まり</span>' : ''}${ends.has(x.id) ? '<span class="chip dark">結末</span>' : ''}${lost.has(x.id) ? '<span class="chip plant">たどり着けない</span>' : ''}${stuck.has(x.id) ? '<span class="chip plant">結末に行けない</span>' : ''}${chk.has(x.id) ? '<span class="chip plant">確認</span>' : ''}`;
+    const flowOn = used && imp.has(x.id) ? `<span class="s">↓ 行き先なし（次の ${nums.get(to[0])} へそのまま進む）</span>` : '';
+    const outs = x.end ? '' : flowOn + x.next.map((y) => `<span class="s">→ ${nums.get(y.toSceneId)}${y.label ? ` 「${esc(y.label)}」` : ''}${y.cond ? `（条件：${esc(y.cond)}）` : ''}</span>`).join('');
     return `${ch}<a class="card br-row" data-br-id="${x.id}" href="${wh(w, 'scene/' + x.id)}"><span class="t">${esc(sceneLabel(w, x, nums))}</span>${marks ? `<span class="chips">${marks}</span>` : ''}${outs}</a>`;
   }).join('');
+  const checks = g.check.length ? `<div class="banner"><ul class="plain"><li><b>確認：書き忘れかもしれないシーン ${g.check.length}件</b>：${g.check.map(link).join('、')}<br><span class="sub">行き先を書いていないので、次のシーンへそのまま進みます。その「次のシーン」は、もっと前のシーンの選択肢の行き先（別のルートの入口など）です。ここで終わるなら「結末」の印を、どこかへ進むなら行き先を足してください。そのまま進むのが正しければ、次のシーンを行き先に足すとこの確認は消えます。</span></li></ul></div>` : '';
   return `<p class="sub">シーンのつながりを上から順に並べています。左の線が道筋で、離れたシーンへ進む行き先は曲がった矢印で示します（前へ戻る矢印は色を変えています）。</p>
+    <p class="sub">決まり：行き先を書いていないシーンは、次のシーンへそのまま進みます（点線）。「結末」の印を付けたシーンと、いちばん最後のシーンで物語が終わります。</p>
     <div class="note">シーン ${g.order.length} ・ 分かれ道 ${forks} ・ 結末 ${g.ends.length}${g.ends.length > 1 ? `（${g.ends.map(link).join('、')}）` : ''}</div>
     ${used ? '' : '<div class="note">行き先を書いたシーンがまだないので、いまは一本道です。シーンを開いて「分岐・行き先」から行き先を足すと、ここに分かれ道が出ます。</div>'}
     ${probs.length ? `<div class="banner"><ul class="plain">${probs.join('')}</ul></div>` : used ? '<div class="note">たどり着けないシーンや、結末に行けないシーンはありません。</div>' : ''}
+    ${checks}
     <div class="br" data-br data-edges="${esc(JSON.stringify(edges))}"><svg class="br-svg" aria-hidden="true"></svg>${rows}</div>`;
 }
 // 分岐図の線は、並べ終えた行の位置を測ってから引く。
@@ -387,7 +411,7 @@ function drawBranch() {
   if (!box) return;
   const svg = $('svg', box), rows = $$('[data-br-id]', box);
   const idx = new Map(rows.map((r, i) => [r.dataset.brId, i]));
-  const all = JSON.parse(box.dataset.edges).map(([a, b]) => ({ a: idx.get(a), b: idx.get(b) }));
+  const all = JSON.parse(box.dataset.edges).map(([a, b, imp]) => ({ a: idx.get(a), b: idx.get(b), imp }));
   const jumps = all.filter((e) => e.b !== e.a + 1).map((e) => ({ ...e, lo: Math.min(e.a, e.b), hi: Math.max(e.a, e.b) })).sort((x, y) => (x.hi - x.lo) - (y.hi - y.lo));
   const lanes = [];
   for (const j of jumps) {
@@ -403,7 +427,7 @@ function drawBranch() {
   const mid = rows.map((r) => { const b = r.getBoundingClientRect(); return (b.top + b.bottom) / 2 - top; });
   const arrow = (x, y, dir) => (dir === 'down' ? `M${x - 4},${y - 6}L${x},${y}L${x + 4},${y - 6}` : `M${x - 6},${y - 4}L${x},${y}L${x - 6},${y + 4}`);
   let h = '';
-  for (const e of all) if (e.b === e.a + 1) h += `<path class="seq" d="M${rail},${mid[e.a] + 5}V${mid[e.b] - 6}"/><path class="seq" d="${arrow(rail, mid[e.b] - 6, 'down')}"/>`;
+  for (const e of all) if (e.b === e.a + 1) h += `<path class="seq ${e.imp ? 'imp' : 'exp'}" d="M${rail},${mid[e.a] + 5}V${mid[e.b] - 6}"/><path class="seq ${e.imp ? '' : 'exp'}" d="${arrow(rail, mid[e.b] - 6, 'down')}"/>`;
   for (const j of jumps) {
     const x = rail - 12 - j.lane * step, y1 = mid[j.a] + 6, y2 = mid[j.b] - 6, d = y2 > y1 ? 1 : -1, r = Math.min(5, Math.abs(y2 - y1) / 2);
     const cls = j.b <= j.a ? 'jump back' : 'jump';
@@ -646,11 +670,13 @@ function sceneCard(w, s, nums, drag, timeMode) {
   const head = timeMode
     ? `<span class="t">${esc(sceneTitle(s))}</span><span class="s">${esc([s.time, `語る順 ${nums.get(s.id)}`, ch ? ch.title : ''].filter(Boolean).join(' ・ '))}</span>`
     : `<span class="t">${nums.get(s.id)}. ${esc(sceneTitle(s))}</span>${s.summary ? `<span class="s">${esc(s.summary)}</span>` : ''}${where ? `<span class="s w">${esc(where)}</span>` : ''}`;
-  return `<div class="card scene ${drag ? '' : 'nodrag'} ${S.ui.lastScene === s.id ? 'last' : ''}" data-scene-card="${s.id}">
+  return `<div class="card scene ${S.ui.progEdit ? 'pe' : ''} ${drag ? '' : 'nodrag'} ${S.ui.lastScene === s.id ? 'last' : ''}" data-scene-card="${s.id}">
     ${drag ? `<button class="handle" data-handle aria-label="${esc(sceneTitle(s))}を並べ替える（上下の矢印キーでも動かせます）">${ic('grip', 20)}</button>` : ''}
     <a class="scene-link" href="${wh(w, 'scene/' + s.id)}">${head}${sceneChips(w, s, nums)}</a>
+    ${S.ui.progEdit ? `<div class="seg mini" role="group" aria-label="${esc(sceneTitle(s))}の進み具合">${Object.entries(STATES).map(([k, v]) => `<button data-act="cardState" data-id="${s.id}" data-v="${k}" aria-pressed="${s.state === k}">${v}</button>`).join('')}</div>` : ''}
   </div>`;
 }
+const ctlIsOpen = () => S.ui.ctlOpen ?? !(window.innerHeight < 700 || ['l', 'xl'].includes(S.settings.fontSize));
 function structureView(w) {
   const ui = S.ui;
   const nums = numMap(w);
@@ -674,15 +700,19 @@ function structureView(w) {
       <button data-act="view" data-v="branch" aria-pressed="${ui.view === 'branch'}">分岐図</button>
     </div>`;
   if (ui.view === 'branch') return { main: `<main class="narrow">${viewSeg}${branchHtml(w, nums)}</main>` };
+  // 小さい画面や大きい文字では、最初は畳んでおく（シーンが1画面目に出るように）
+  const ctlOpen = ctlIsOpen();
   const pa = progOf(w.scenes);
   const pct = pa.target && pa.count ? Math.min(100, Math.round(pa.count / pa.target * 100)) : pa.n ? Math.round(pa.done / pa.n * 100) : 0;
   const progCard = prog && !tl ? `<div class="card stack prog" style="gap:6px">
       <div class="row between"><b>進み具合</b><span class="sub">書き終えた ${pa.done} / ${pa.n} シーン${pa.writing ? ` ・ 執筆中 ${pa.writing}` : ''}</span></div>
       <div class="pbar" role="img" aria-label="進み具合 ${pct}%"><i style="width:${pct}%"></i></div>
       ${pa.count || pa.target ? `<span class="sub">書いた ${fmtN(pa.count)}字（原稿用紙 約${fmtN(sheets(pa.count))}枚）${pa.target ? ` ／ 予定 ${fmtN(pa.target)}字（約${fmtN(sheets(pa.target))}枚）` : ''}</span>` : ''}
+      <button class="pill" data-act="progEdit" aria-pressed="${!!ui.progEdit}">一覧で進み具合を付ける</button>
     </div>` : '';
   const controls = `${tl ? '<div class="tl-ctl">' : ''}
     ${viewSeg}${progCard}
+    <details class="ctl" ${ctlOpen ? 'open' : ''}><summary data-act="ctl">並び順・絞り込み<span class="sub">${ui.order === 'time' ? '作中の時間順' : '語る順'}${ui.filter.length ? ' ・ 絞り込み中' : ''}</span></summary><div class="stack">
     <div class="row"><span class="label" style="flex:0 0 auto">並び順</span>
       <div class="seg2 grow" role="group" aria-label="並び順">
         <button data-act="order" data-v="story" aria-pressed="${ui.order === 'story'}">語る順</button>
@@ -690,7 +720,8 @@ function structureView(w) {
       </div></div>
     <p class="sub">${ui.order === 'time' ? '作中の時間順＝物語の中で出来事が起きた順です。回想などを時系列で確かめられます。' : '語る順＝読者（プレイヤー）に見せる順です。'}</p>
     <div class="pills" role="group" aria-label="絞り込み">${pill('all', 'すべて')}${povs.map((c) => pill('pov:' + c.id, '視点 ' + c.name)).join('')}${pill('open', '未回収の伏線あり')}${prog ? pill('todo', '書き終えていない') : ''}${tl ? '' : `<button class="pill" data-act="dense" aria-pressed="${ui.dense}">行を詰める</button>`}</div>
-    ${tl ? `<div class="row"><button class="pill" data-act="zoom" aria-pressed="${ui.zoom}">縮小して全体を見る</button></div></div>` : ''}`;
+    ${tl ? `<div class="row"><button class="pill" data-act="zoom" aria-pressed="${ui.zoom}">縮小して全体を見る</button></div>` : ''}
+    </div></details>${tl ? '</div>' : ''}`;
   const drag = !ui.filter.length;
   let body;
   if (ui.view === 'timeline') body = timelineHtml(w, nums);
@@ -981,9 +1012,10 @@ function materialView(w) {
 
 // ---------- 検索 ----------
 function searchResults(w) {
-  const q = S.ui.q.trim().toLowerCase();
+  const fold = (x) => (x || '').normalize('NFKC').toLowerCase();
+  const q = fold(S.ui.q.trim());
   if (!q) return '<p class="empty">シーン・キャラ・場所・用語・伏線・メモをまとめて探せます。</p>';
-  const hit = (...t) => t.some((x) => (x || '').toLowerCase().includes(q));
+  const hit = (...t) => t.some((x) => fold(x).includes(q));
   const nums = numMap(w);
   const nm = (arr, id) => (byId(arr, id) || {}).name;
   const sec = (title, items) => (items.length ? `<h3 class="sec">${title}</h3>${items.join('')}` : '');
@@ -1122,6 +1154,7 @@ async function pick(title, items, emptyText = '選べる項目がありません
 // あとから別の編集（別のタブや同期を含む）が入ったら、書いた内容を巻き戻さないよう通知ごと取り下げる。
 // 続けて行った操作は、新しい順に1つずつ戻せる。
 let undoStack = [];
+const foreignRev = new Map(); // 別のタブや同期から取り込んだ内容の更新日時（作品ごと）
 const undoValid = (e) => { const w = byId(S.works, e.id); return !!w && w.updatedAt === e.after; };
 function checkUndo() {
   const top = undoStack[undoStack.length - 1];
@@ -1131,9 +1164,11 @@ function toast(msg, undo) {
   $$('.toast').forEach((x) => x.remove());
   let entry = null;
   if (undo && undo.after !== undefined) entry = undo; // 積んである1つ前の操作
+  else if (undo && undo.run) { entry = undo; undoStack = []; } // 独自の戻し方（複数の作品をまとめて戻す）
   else if (undo) {
     const w = byId(S.works, undo.id);
-    if (w) {
+    // 操作の前の控えを取ったあとに外から変更が入っていたら、戻すとその変更が消えるので出さない
+    if (w && !(foreignRev.get(undo.id) > undo.rev)) {
       const prev = undoStack[undoStack.length - 1];
       if (!(prev && prev.id === undo.id && prev.after === undo.rev)) undoStack = [];
       entry = { ...undo, after: w.updatedAt };
@@ -1151,7 +1186,7 @@ function toast(msg, undo) {
     t.dataset.undo = '1';
     const b = document.createElement('button');
     b.textContent = '元に戻す';
-    b.addEventListener('click', () => { t.remove(); runUndo(entry); });
+    b.addEventListener('click', () => { t.remove(); if (entry.run) entry.run(); else runUndo(entry); });
     t.append(b);
   }
   document.body.append(t);
@@ -1197,18 +1232,21 @@ function workText(w) {
   const name = (arr, id) => (byId(arr, id) || {}).name || '';
   const label = (id) => sceneLabel(w, byId(w.scenes, id), nums);
   const L = [`# ${w.title}`, ''];
+  if (progUsed(w)) { const pa = progOf(w.scenes); L.push(`進み具合：書き終えた ${pa.done} / ${pa.n} シーン${progChars(pa) ? ` ・ ${progChars(pa)}` : ''}`, ''); }
   for (const c of w.chapters) {
     L.push(`## ${c.title}`, '');
     for (const s of w.scenes.filter((x) => x.chapterId === c.id)) {
       L.push(`### ${nums.get(s.id)}. ${sceneTitle(s)}`);
       const meta = [['視点', name(w.chars, s.povId)], ['場所', name(w.places, s.placeId)], ['日時', s.time], ['登場', s.charIds.map((id) => name(w.chars, id)).filter(Boolean).join('、')]].filter((x) => x[1]);
       if (meta.length) L.push(meta.map(([k, v]) => `${k}：${v}`).join(' / '));
+      if (s.state || s.target || s.count) L.push(`進み具合：${STATES[s.state]}${s.target || s.count ? ` / ${fmtN(s.count)}${s.target ? ` / ${fmtN(s.target)}` : ''}字` : ''}`);
       if (s.summary) L.push('', s.summary);
       const pl = w.foreshadows.filter((f) => f.plantSceneIds.includes(s.id)).map((f) => f.title);
       const py = w.foreshadows.filter((f) => f.payoffSceneIds.includes(s.id)).map((f) => f.title);
       if (pl.length) L.push('', `伏線を張る：${pl.join('、')}`);
       if (py.length) L.push('', `伏線を回収：${py.join('、')}`);
-      if (s.next.length) { L.push('', '行き先：'); for (const x of s.next) L.push(`- ${x.label ? `「${x.label}」` : ''}→ ${label(x.toSceneId)}${x.cond ? `（条件：${x.cond}）` : ''}`); }
+      if (s.end) L.push('', '結末：ここで物語が終わる');
+      else if (s.next.length) { L.push('', '行き先：'); for (const x of s.next) L.push(`- ${x.label ? `「${x.label}」` : ''}→ ${label(x.toSceneId)}${x.cond ? `（条件：${x.cond}）` : ''}`); }
       if (s.note) L.push('', `メモ：${s.note}`);
       L.push('');
     }
@@ -1294,7 +1332,7 @@ function importFile() {
     let same = 0, fileNewer = 0;
     for (const w of list) {
       const cur = byId(S.works, w.id);
-      if (!cur) fresh.push(w); else if (w.updatedAt === cur.updatedAt) same++; else { clash.push(w); if (w.updatedAt > cur.updatedAt) fileNewer++; }
+      if (!cur) fresh.push(w); else if (w.updatedAt === cur.updatedAt && JSON.stringify(w) === JSON.stringify(cur)) same++; else { clash.push(w); if (w.updatedAt > cur.updatedAt) fileNewer++; }
     }
     let mode = 'keep';
     if (clash.length) {
@@ -1306,13 +1344,13 @@ function importFile() {
         { id: 'keep', label: 'そのままにする', sub: 'この作品は読み込みません' },
       ], '', 'やめる') || 'keep';
     }
-    const put = [];
+    const put = [], olds = [];
     let undo = null;
     for (const w of fresh) { S.works.push(w); put.push(w); }
     if (mode === 'replace') {
       for (const w of clash) {
         const cur = byId(S.works, w.id);
-        if (clash.length === 1) undo = undoer(snap(cur));
+        olds.push(snap(cur));
         w.updatedAt = Math.max(Date.now(), cur.updatedAt + 1);
         S.works[S.works.indexOf(cur)] = w; put.push(w);
       }
@@ -1330,6 +1368,14 @@ function importFile() {
     if (same) parts.push(`同じ内容 ${same}`);
     if (skipped) parts.push(`読めなかった ${skipped}`);
     render();
+    if (olds.length) {
+      const after = new Map(clash.map((w) => [w.id, w.updatedAt]));
+      undo = { run() {
+        if (![...after].every(([id, t]) => (byId(S.works, id) || {}).updatedAt === t)) return toast('そのあとに別の変更が入ったため、元に戻せませんでした');
+        for (const b of olds) { const o = normalize(JSON.parse(b)); S.works[S.works.findIndex((x) => x.id === o.id)] = o; touch(o); }
+        render(); toast(`元に戻しました（${olds.length}作品）`);
+      } };
+    }
     toast(put.length ? `読み込みました（${parts.join('・')}）` : `変更はありません（${parts.join('・')}）`, undo);
   });
   inp.click();
@@ -1501,6 +1547,9 @@ const actions = {
   // 構成
   view(el) { S.ui.view = el.dataset.v; saveUi(); render(); },
   toBranch() { S.ui.view = 'branch'; saveUi(); go(wh(R.w, 'structure')); },
+  ctl() { S.ui.ctlOpen = !ctlIsOpen(); render(); },
+  progEdit() { S.ui.progEdit = !S.ui.progEdit; render(); },
+  cardState(el) { const s = byId(R.w.scenes, el.dataset.id); if (!s) return; s.state = el.dataset.v; touch(R.w); render(); },
   sceneState(el) { const s = curScene(); if (!s) return; s.state = el.dataset.v; touch(R.w); render(); },
   endToggle() { const s = curScene(); if (!s) return; s.end = !s.end; touch(R.w); render(); },
   fsSort(el) { const v = el.dataset.v; if (S.ui.fsSort === v) S.ui.fsDesc = !S.ui.fsDesc; else { S.ui.fsSort = v; S.ui.fsDesc = false; } render(); },
@@ -1555,6 +1604,8 @@ const actions = {
     if (['up', 'down', 'top', 'end'].includes(r)) toast('章を移動しました', undoer(before));
   },
   sceneAdd(el) {
+    const fr = S.ui.fresh; // 連打しても、作りかけの空のシーンを増やさない
+    if (fr && fr.w === R.w.id && byId(R.w.scenes, fr.s)) return go(wh(R.w, 'scene/' + fr.s));
     const s = addScene(R.w, el.dataset.id);
     S.ui.fresh = { w: R.w.id, s: s.id }; // 何も書かずに戻ったら残さない
     touch(R.w); go(wh(R.w, 'scene/' + s.id));
@@ -1596,16 +1647,26 @@ const actions = {
     if (label === null) return;
     const cond = await ask('進むための条件（空でもかまいません）', '', '例：鍵を持っている', false, true);
     if (cond === null) return;
-    s.next.push({ id: uid(), label, cond, toSceneId: to });
+    const now = byId(w.scenes, s.id);
+    if (!now || !byId(w.scenes, to)) return toast('別の場所でシーンが変わったため、追加できませんでした');
+    now.next.push({ id: uid(), label, cond, toSceneId: to });
     touch(w); render();
   },
   async nextEdit(el) {
-    const w = R.w, x = byId(curScene().next, el.dataset.id);
+    const w = R.w, sid = R.a, id = el.dataset.id, nums = numMap(w);
+    const cur = () => { const s = byId(w.scenes, sid); return s && byId(s.next, id); }; // 待っている間に入れ替わることがあるので、そのつど取り直す
+    let x = cur();
+    if (!x) return;
+    const to = await pick('進む先のシーン', [{ id: x.toSceneId, label: `いまのまま：${sceneLabel(w, byId(w.scenes, x.toSceneId), nums)}` },
+      ...storyScenes(w).filter((y) => y.id !== sid && y.id !== x.toSceneId).map((y) => ({ id: y.id, label: sceneLabel(w, y, nums), sub: (byId(w.chapters, y.chapterId) || {}).title }))]);
+    if (!to) return;
     const label = await ask('選択肢の文（空でもかまいません）', x.label, '', false, true);
     if (label === null) return;
     const cond = await ask('進むための条件（空でもかまいません）', x.cond, '', false, true);
     if (cond === null) return;
-    x.label = label; x.cond = cond;
+    x = cur();
+    if (!x || !byId(w.scenes, to)) return toast('別の場所でこの行き先が変わったため、直せませんでした');
+    x.toSceneId = to; x.label = label; x.cond = cond;
     touch(w); render();
   },
   nextDel(el) {
@@ -1629,26 +1690,31 @@ const actions = {
     touch(R.w); render();
   },
   async fsPlantHere() {
-    const w = R.w, before = snap(w);
+    const w = R.w, before = snap(w), sid = R.a;
     // すでにある伏線（フラグ）を、このシーンでも張れる。同じ名前の重複を作らないため
-    const cands = w.foreshadows.filter((f) => !f.plantSceneIds.includes(R.a));
+    const cands = w.foreshadows.filter((f) => !f.plantSceneIds.includes(sid));
+    const game = w.foreshadows.some((f) => f.kind === 'フラグ') || w.scenes.some((x) => x.next.length);
     let r = '__new';
-    if (cands.length) {
-      r = await pick('ここで張る伏線', [{ id: '__new', label: '新しい伏線を作る' }, ...cands.map((f) => ({ id: f.id, label: f.title, sub: `すでにある伏線を、このシーンでも張る（${STATUS[fsStatus(f)]}）` }))]);
+    if (cands.length || game) {
+      r = await pick('ここで張る伏線', [{ id: '__new', label: '新しい伏線を作る' }, { id: '__flag', label: '新しいフラグを作る', sub: 'ゲームの条件分岐に使う印（ここで立てる）' },
+        ...cands.map((f) => ({ id: f.id, label: f.title, sub: `すでにある${f.kind === 'フラグ' ? 'フラグ' : '伏線'}を、このシーンでも${f.kind === 'フラグ' ? '立てる' : '張る'}（${STATUS[fsStatus(f)]}）` }))]);
       if (!r) return;
     }
-    if (r === '__new') {
-      const t = await ask('ここで張る伏線', '', '例：止まった時計');
+    if (r === '__new' || r === '__flag') {
+      const t = await ask(r === '__flag' ? 'ここで立てるフラグ' : 'ここで張る伏線', '', r === '__flag' ? '例：古い鍵を持っている' : '例：止まった時計');
       if (!t) return;
-      w.foreshadows.push(newFs(t, R.a));
+      const f = newFs(t, sid);
+      if (r === '__flag') f.kind = 'フラグ';
+      w.foreshadows.push(f);
       touch(w); return render();
     }
-    byId(w.foreshadows, r).plantSceneIds.push(R.a);
+    byId(w.foreshadows, r).plantSceneIds.push(sid);
     touch(w); render(); toast('このシーンでも張るようにしました', undoer(before));
   },
   async fsPayHere() {
     const w = R.w, nums = numMap(w);
-    const items = w.foreshadows.filter((f) => !f.payoffSceneIds.includes(R.a) && !f.plantSceneIds.includes(R.a)).map((f) => ({
+    const before = snap(w);
+    const items = w.foreshadows.filter((f) => !f.payoffSceneIds.includes(R.a) && (f.kind === 'フラグ' || !f.plantSceneIds.includes(R.a))).map((f) => ({
       id: f.id, label: f.title,
       sub: `${f.plantSceneIds.length ? `張った場面：${f.plantSceneIds.map((id) => nums.get(id)).join('、')}` : '張った場面が未設定'}${f.payoffSceneIds.length ? ' ・ ほかでも回収済み' : ''}`,
     }));
@@ -1657,7 +1723,7 @@ const actions = {
     const f = byId(w.foreshadows, r);
     f.payoffSceneIds.push(R.a); f.hold = false;
     touch(w); render();
-    if (fsLate(f, nums)) toast('注意：回収が「張る」より前のシーンになっています');
+    toast(fsLate(f, nums) ? '注意：回収が「張る」より前のシーンになっています' : 'このシーンで回収するようにしました', undoer(before));
   },
   fsUnlink(el) {
     const w = R.w, before = snap(w);
@@ -1783,7 +1849,11 @@ const changes = {
       }
       return render();
     }
-    if (k === 'target' || k === 'count') { s[k] = Math.max(0, Math.floor(+el.value) || 0); return touch(w); }
+    if (k === 'target' || k === 'count') {
+      const v = Math.min(MAX_CHARS, Math.max(0, Math.floor(+el.value) || 0));
+      if (+el.value < 0 || +el.value > MAX_CHARS) el.value = v || ''; // 入れられない数は、その場で直して見せる
+      s[k] = v; return touch(w);
+    }
     const oldGroup = timeGroup(s), oldSub = sceneDayKey(s);
     s[k] = (k === 'povId' || k === 'placeId') ? (el.value || null) : el.value;
     if (k === 'time') placeByTime(w, s, oldGroup, oldSub);
@@ -1857,6 +1927,12 @@ function endDrag(apply) {
   d.ghost.remove();
   clearDropMarks();
   const w = R.w;
+  if (apply && w && !d.target && !d.into) {
+    const cards = $$('[data-scene-card]'), last = cards[cards.length - 1];
+    if (last && last.dataset.sceneCard !== d.id && d.y > last.getBoundingClientRect().bottom) {
+      if (S.ui.order === 'time') { d.target = last.dataset.sceneCard; d.after = true; } else d.into = byId(w.scenes, last.dataset.sceneCard).chapterId;
+    }
+  }
   if (!apply || !w || (!d.target && !d.into)) return render();
   const s = byId(w.scenes, d.id);
   const before = snap(w);
@@ -1982,14 +2058,12 @@ if (BC) {
   BC.onmessage = async () => {
     let fresh;
     try { fresh = (await DB.allWorks()).map(normalize); } catch (e) { return; }
-    S.works = fresh.map((f) => { const o = byId(S.works, f.id); return !o ? f : f.updatedAt > o.updatedAt ? adopt(o, f) : o; });
+    S.works = fresh.map((f) => { const o = byId(S.works, f.id); if (o && f.updatedAt > o.updatedAt) foreignRev.set(f.id, f.updatedAt); return !o ? f : f.updatedAt > o.updatedAt ? adopt(o, f) : o; });
     checkUndo();
     if (!(drag || $('dialog[open]') || typing())) return render();
+    // 入力中の欄はそのままにする。続けて打てばその内容が保存され（あとから打った側が残る）、
+    // 打たずに離れれば別タブの内容が表示される。ここで保存し直すとタブ同士で保存が往復する。
     R = parse(); stale = true;
-    // いま打っている欄の内容は、取り込んだあとも残す
-    const el = document.activeElement.closest && document.activeElement.closest('[data-chg="scene"],[data-chg="mat"]');
-    const m = el && el.tagName !== 'SELECT' && R.w ? (el.dataset.chg === 'scene' ? curScene() : curMat()) : null;
-    if (m && m[el.dataset.k] !== el.value) changes[el.dataset.chg](el);
   };
   document.addEventListener('focusout', () => setTimeout(() => { if (stale && !drag && !$('dialog[open]') && !typing()) render(); }, 0));
 }
